@@ -13,7 +13,6 @@ RUN npm install --omit=dev
 # Copy application code
 COPY index.js ./
 COPY sync-artworks.js ./
-COPY routes ./routes
 COPY utils ./utils
 
 # Set environment variables
