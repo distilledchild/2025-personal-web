@@ -5,7 +5,7 @@ import { TodoDev } from './TodoDev';
 import { TodoNote } from './TodoNote';
 import { API_URL } from '../utils/apiConfig';
 import { PageHeader } from '../components/PageHeader';
-import { fetchMemberRole, getStoredUserProfile } from '../utils/auth';
+import { fetchMemberRole, getStoredUserProfile, subscribeToUserProfileChanges } from '../utils/auth';
 
 export const Todo: React.FC = () => {
     // ============================================================================
@@ -31,18 +31,23 @@ export const Todo: React.FC = () => {
 
     React.useEffect(() => {
         const checkAuth = async () => {
+            setAuthLoading(true);
             // Get user data
             const userData = getStoredUserProfile<any>();
-            if (userData) {
+            if (userData?.email) {
                 try {
                     setUser(userData);
 
-                    // Check authorization
+                    // Check ADMIN-only authorization
                     const data = await fetchMemberRole(userData.email);
-                    setIsAuthorized(data.authorized);
+                    setIsAuthorized(String(data.role || '').toUpperCase() === 'ADMIN');
                 } catch (e) {
                     console.error('Failed to parse user data', e);
+                    setIsAuthorized(false);
                 }
+            } else {
+                setUser(null);
+                setIsAuthorized(false);
             }
             setAuthLoading(false);
         };
@@ -61,11 +66,16 @@ export const Todo: React.FC = () => {
 
         checkAuth();
         fetchProjects();
+
+        const unsubscribe = subscribeToUserProfileChanges(checkAuth);
+        return () => {
+            unsubscribe();
+        };
     }, []);
 
     React.useEffect(() => {
         if (!authLoading && !isAuthorized) {
-            navigate('/');
+            navigate('/', { replace: true });
         }
     }, [authLoading, isAuthorized, navigate]);
 
@@ -75,6 +85,10 @@ export const Todo: React.FC = () => {
                 <p className="text-slate-500">Loading...</p>
             </div>
         );
+    }
+
+    if (!isAuthorized) {
+        return null;
     }
 
     return (

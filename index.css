@@ -160,3 +160,88 @@ body::-webkit-scrollbar,
 html::-webkit-scrollbar {
   display: none;  /* Chrome, Safari and Opera */
 }
+
+/* Responsive stepped header typography & spacing:
+   >= 1420px: Original full size (Logo 2.4rem, Nav 2rem)
+   1280px - 1419px: Step 1 shrink (Logo 2.05rem, Nav 1.6rem)
+   1120px - 1279px: Step 2 shrink (Logo 1.7rem, Nav 1.2rem)
+   < 1120px: Mobile/tablet hamburger menu
+*/
+.header-brand {
+  font-size: clamp(1.5rem, 4vw, 2.2rem);
+  transition: font-size 150ms ease;
+}
+
+.header-desktop-nav {
+  display: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  transition: gap 150ms ease;
+}
+
+.header-mobile-only {
+  display: block;
+}
+
+.header-nav-tab {
+  font-size: 1.2rem;
+  padding: 0.5rem 0.65rem;
+  transition: font-size 150ms ease, padding 150ms ease, transform 200ms ease, color 200ms ease;
+}
+
+/* Step 2 shrink: 1120px - 1279px */
+@media (min-width: 1120px) {
+  .header-desktop-nav {
+    display: flex;
+    gap: 0.25rem;
+  }
+  .header-mobile-only {
+    display: none;
+  }
+  .header-brand {
+    font-size: 1.7rem;
+  }
+  .header-nav-tab {
+    font-size: 1.2rem;
+    padding: 0.5rem 0.65rem;
+  }
+}
+
+/* Step 1 shrink: 1280px - 1419px */
+@media (min-width: 1280px) {
+  .header-brand {
+    font-size: 2.05rem;
+  }
+  .header-desktop-nav {
+    gap: 0.35rem;
+  }
+  .header-nav-tab {
+    font-size: 1.6rem;
+    padding: 0.6rem 0.8rem;
+  }
+}
+
+/* Original full size: >= 1420px (fits 1470px MacBook Air full-screen cleanly) */
+@media (min-width: 1420px) {
+  .header-brand {
+    font-size: 2.4rem;
+  }
+  .header-desktop-nav {
+    gap: 0.4rem;
+  }
+  .header-nav-tab {
+    font-size: 2rem;
+    padding: 0.75rem 0.9rem;
+  }
+}
+
+/* Extra-wide desktop: original wide spacing */
+@media (min-width: 1560px) {
+  .header-desktop-nav {
+    gap: 0.75rem;
+  }
+  .header-nav-tab {
+    padding: 0.75rem 1.25rem;
+  }
+}
