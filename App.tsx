@@ -190,14 +190,12 @@ const Layout: React.FC = () => {
             active={location.pathname.startsWith('/interests')}
             colorClass="text-[#FFA300] hover:text-[#FFD180]"
           />
-          {isAdminUser && (
-            <LiquidTab
-              to="/investments"
-              label="Investments"
-              active={location.pathname.startsWith('/investments')}
-              colorClass="text-[#6CABDD] hover:text-[#A6D1F2]"
-            />
-          )}
+          <LiquidTab
+            to="/investments"
+            label="Investments"
+            active={location.pathname.startsWith('/investments')}
+            colorClass="text-[#6CABDD] hover:text-[#A6D1F2]"
+          />
           <LiquidTab
             to="/contact/contactinfo"
             label="Contact"
@@ -245,11 +243,9 @@ const Layout: React.FC = () => {
               <Link to="/interests/analysis/1" onClick={() => setMobileMenuOpen(false)} className="text-2xl font-extrabold text-[#FFA300] hover:text-[#FFD180] transition-colors px-4 py-2">
                 Interests
               </Link>
-              {isAdminUser && (
-                <Link to="/investments" onClick={() => setMobileMenuOpen(false)} className="text-2xl font-extrabold text-[#6CABDD] hover:text-[#A6D1F2] transition-colors px-4 py-2">
-                  Investments
-                </Link>
-              )}
+              <Link to="/investments" onClick={() => setMobileMenuOpen(false)} className="text-2xl font-extrabold text-[#6CABDD] hover:text-[#A6D1F2] transition-colors px-4 py-2">
+                Investments
+              </Link>
               <Link to="/contact/contactinfo" onClick={() => setMobileMenuOpen(false)} className="text-2xl font-extrabold text-purple-500 hover:text-purple-300 transition-colors px-4 py-2">
                 Contact
               </Link>
@@ -310,8 +306,8 @@ const GoogleLogin: React.FC = () => {
       if (confirm('Do you want to logout?')) {
         clearStoredUserProfile();
         setUser(null);
-        // Redirect to home if on restricted pages (/todo or /investments)
-        if (location.pathname.startsWith('/todo') || location.pathname.startsWith('/investments')) {
+        // Redirect to home if on admin-only /todo pages
+        if (location.pathname.startsWith('/todo')) {
           navigate('/');
         }
       }

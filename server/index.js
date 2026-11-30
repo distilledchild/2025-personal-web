@@ -392,6 +392,186 @@ app.get('/api/finance/market-data', async (req, res) => {
     }
 });
 
+// Investments Stock Market Indices cache (keyed by `${market}:${range}`)
+const investmentIndicesCache = new Map();
+const INVESTMENT_INDICES_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
+const INVESTMENT_MARKETS = {
+    kor: {
+        timeZone: 'Asia/Seoul',
+        tzLabel: 'KST',
+        indices: [
+            { id: 'kospi', name: 'KOSPI', subtitle: 'Korea Composite Stock Price Index', symbol: '^KS11', unit: 'Pts' },
+            { id: 'kosdaq', name: 'KOSDAQ', subtitle: 'Korea Securities Dealers Automated Quotations', symbol: '^KQ11', unit: 'Pts' },
+            { id: 'usdkrw', name: 'USD / KRW', subtitle: 'US Dollar to Korean Won Exchange Rate', symbol: 'KRW=X', unit: 'KRW' }
+        ]
+    },
+    us: {
+        timeZone: 'America/New_York',
+        tzLabel: 'ET',
+        indices: [
+            { id: 'sp500', name: 'S&P 500', subtitle: 'US Large-Cap 500', symbol: '^GSPC', unit: 'Pts' },
+            { id: 'nasdaq', name: 'NASDAQ', subtitle: 'NASDAQ Composite', symbol: '^IXIC', unit: 'Pts' },
+            { id: 'dow', name: 'Dow Jones', subtitle: 'Dow Jones Industrial Avg', symbol: '^DJI', unit: 'Pts' },
+            { id: 'russell2000', name: 'Russell 2000', subtitle: 'US Small-Cap 2000', symbol: '^RUT', unit: 'Pts' },
+            { id: 'vix', name: 'VIX', subtitle: 'CBOE Volatility Index', symbol: '^VIX', unit: 'Pts' },
+            { id: 'us10y', name: 'US 10Y Yield', subtitle: '10-Year Treasury Yield', symbol: '^TNX', unit: '%' }
+        ]
+    },
+    resources: {
+        timeZone: 'America/New_York',
+        tzLabel: 'ET',
+        indices: [
+            { id: 'gold', name: 'Gold', subtitle: 'COMEX Gold Futures (USD/oz)', symbol: 'GC=F', unit: 'USD' },
+            { id: 'silver', name: 'Silver', subtitle: 'COMEX Silver Futures (USD/oz)', symbol: 'SI=F', unit: 'USD' },
+            { id: 'copper', name: 'Copper', subtitle: 'COMEX Copper Futures (USD/lb)', symbol: 'HG=F', unit: 'USD' },
+            { id: 'platinum', name: 'Platinum', subtitle: 'NYMEX Platinum Futures (USD/oz)', symbol: 'PL=F', unit: 'USD' },
+            { id: 'palladium', name: 'Palladium', subtitle: 'NYMEX Palladium Futures (USD/oz)', symbol: 'PA=F', unit: 'USD' },
+            { id: 'wti', name: 'WTI Crude Oil', subtitle: 'NYMEX WTI Crude Futures (USD/bbl)', symbol: 'CL=F', unit: 'USD' }
+        ]
+    }
+};
+
+const INVESTMENT_RANGES = {
+    '1M': { days: 32, interval: '1d' },
+    '3M': { days: 95, interval: '1d' },
+    '6M': { days: 185, interval: '1d' },
+    '1Y': { days: 370, interval: '1d' },
+    '5Y': { days: 1830, interval: '1wk' }
+};
+
+app.get('/api/investments/indices', async (req, res) => {
+    try {
+        const marketKey = String(req.query.market || 'kor').toLowerCase();
+        const rangeKey = String(req.query.range || '3M').toUpperCase();
+        const forceRefresh = req.query.refresh === '1';
+
+        const marketConfig = INVESTMENT_MARKETS[marketKey];
+        if (!marketConfig) {
+            return res.status(400).json({ error: 'Invalid market. Use "kor", "us", or "resources".' });
+        }
+
+        const rangeConfig = INVESTMENT_RANGES[rangeKey] || INVESTMENT_RANGES['3M'];
+        const normalizedRange = INVESTMENT_RANGES[rangeKey] ? rangeKey : '3M';
+        const cacheKey = `${marketKey}:${normalizedRange}`;
+
+        const cached = investmentIndicesCache.get(cacheKey);
+        if (!forceRefresh && cached && (Date.now() - cached.timestamp < INVESTMENT_INDICES_CACHE_TTL_MS)) {
+            return res.json(cached.payload);
+        }
+
+        const period1 = new Date(Date.now() - rangeConfig.days * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+        const period2 = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+        const formatMarketDate = (dateInput, timeZone) => {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+            }).formatToParts(new Date(dateInput));
+            const year = parts.find(p => p.type === 'year')?.value;
+            const month = parts.find(p => p.type === 'month')?.value;
+            const day = parts.find(p => p.type === 'day')?.value;
+            return `${year}-${month}-${day}`;
+        };
+
+        const fetchedAt = new Date().toLocaleString('en-US', {
+            timeZone: marketConfig.timeZone,
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true
+        }) + ` ${marketConfig.tzLabel}`;
+
+        const indices = await Promise.all(
+            marketConfig.indices.map(async (item) => {
+                try {
+                    const [quote, chartData] = await Promise.all([
+                        yf.quote(item.symbol),
+                        yf.chart(item.symbol, {
+                            period1,
+                            period2,
+                            interval: rangeConfig.interval
+                        })
+                    ]);
+
+                    const dedupMap = new Map();
+                    for (const row of (chartData.quotes || [])) {
+                        if (row.close == null || Number.isNaN(row.close)) continue;
+                        const dateStr = formatMarketDate(row.date, marketConfig.timeZone);
+                        dedupMap.set(dateStr, {
+                            date: dateStr,
+                            close: Number(row.close.toFixed(2)),
+                            volume: row.volume ?? null
+                        });
+                    }
+
+                    if (quote?.regularMarketPrice != null && !Number.isNaN(quote.regularMarketPrice)) {
+                        const marketDate = quote.regularMarketTime
+                            ? formatMarketDate(quote.regularMarketTime, marketConfig.timeZone)
+                            : formatMarketDate(new Date(), marketConfig.timeZone);
+                        dedupMap.set(marketDate, {
+                            date: marketDate,
+                            close: Number(quote.regularMarketPrice.toFixed(2)),
+                            volume: quote.regularMarketVolume ?? null
+                        });
+                    }
+
+                    const history = Array.from(dedupMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+                    const firstClose = history.length > 0 ? history[0].close : null;
+                    const lastClose = history.length > 0 ? history[history.length - 1].close : quote?.regularMarketPrice ?? null;
+                    const periodChangePercent = (firstClose && lastClose)
+                        ? Number((((lastClose - firstClose) / firstClose) * 100).toFixed(2))
+                        : null;
+
+                    return {
+                        id: item.id,
+                        name: item.name,
+                        subtitle: item.subtitle,
+                        symbol: item.symbol,
+                        unit: item.unit,
+                        price: quote?.regularMarketPrice != null ? Number(quote.regularMarketPrice.toFixed(2)) : lastClose,
+                        change: quote?.regularMarketChange != null ? Number(quote.regularMarketChange.toFixed(2)) : 0,
+                        changePercent: quote?.regularMarketChangePercent != null ? Number(quote.regularMarketChangePercent.toFixed(2)) : 0,
+                        previousClose: quote?.regularMarketPreviousClose != null ? Number(quote.regularMarketPreviousClose.toFixed(2)) : null,
+                        dayHigh: quote?.regularMarketDayHigh != null ? Number(quote.regularMarketDayHigh.toFixed(2)) : null,
+                        dayLow: quote?.regularMarketDayLow != null ? Number(quote.regularMarketDayLow.toFixed(2)) : null,
+                        marketState: quote?.marketState || 'CLOSED',
+                        periodChangePercent,
+                        history
+                    };
+                } catch (e) {
+                    console.error(`[Investments] Error fetching ${item.symbol}:`, e?.message || e);
+                    return {
+                        id: item.id,
+                        name: item.name,
+                        subtitle: item.subtitle,
+                        symbol: item.symbol,
+                        unit: item.unit,
+                        error: 'Unavailable',
+                        history: []
+                    };
+                }
+            })
+        );
+
+        const payload = {
+            market: marketKey,
+            range: normalizedRange,
+            fetchedAt,
+            indices
+        };
+
+        investmentIndicesCache.set(cacheKey, { timestamp: Date.now(), payload });
+        res.json(payload);
+    } catch (err) {
+        console.error('Error fetching investment indices:', err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
 // FRED Macro Data cache
 let macroCache = null;
 let lastMacroFetch = 0;
