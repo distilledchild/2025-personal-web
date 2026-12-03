@@ -572,6 +572,619 @@ app.get('/api/investments/indices', async (req, res) => {
     }
 });
 
+// Institutional Crypto Holdings & Live Quotes (BTC, ETH, ZEC, LTC)
+// Methodology: Strict separation between Metric A (Total ETF/Fund holdings) and Metric B (Institutional-managed estimate = Corporate self-custody + ETF * 13F share)
+const cryptoInstitutionalCache = new Map();
+const CRYPTO_INSTITUTIONAL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+const FARSIDE_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const FARSIDE_MONTH_MAP = {
+    Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06',
+    Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12'
+};
+const MONTHS_2026 = [
+    '26.01', '26.02', '26.03', '26.04', '26.05', '26.06',
+    '26.07', '26.08', '26.09', '26.10', '26.11', '26.12'
+];
+
+const parseFarsideNumber = (raw) => {
+    if (!raw) return null;
+    const s = String(raw).replace(/,/g, '').trim();
+    if (!s || s === '-' || s === '–' || s === 'N/A') return null;
+    if (s.startsWith('(') && s.endsWith(')')) {
+        const n = parseFloat(s.slice(1, -1));
+        return Number.isFinite(n) ? -n : null;
+    }
+    const n = parseFloat(s);
+    return Number.isFinite(n) ? n : null;
+};
+
+const fetchFarsideMonthlyFlows = async (url) => {
+    if (!url) {
+        return {
+            available: false,
+            sourceUrl: null,
+            monthlyMap: new Map(),
+            tradingDaysMap: new Map(),
+            lastDate: null,
+            allTimeTotalUsdM: null,
+            recentDaily: [],
+            error: null
+        };
+    }
+
+    try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        const response = await fetch(url, {
+            headers: { 'User-Agent': FARSIDE_USER_AGENT },
+            signal: controller.signal
+        });
+        clearTimeout(timer);
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const html = await response.text();
+        const tables = html.match(/<table[\s\S]*?<\/table>/gi) || [];
+        const dataTable = tables.find((tbl) => (tbl.match(/<tr/gi) || []).length > 5);
+        if (!dataTable) {
+            throw new Error('Farside flow table not found');
+        }
+
+        const rows = dataTable.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+        const monthlyMap = new Map();
+        const tradingDaysMap = new Map();
+        const daily2026 = [];
+        let lastDate = null;
+        let allTimeTotalUsdM = null;
+
+        for (const r of rows) {
+            const cells = (r.match(/<t[dh][^>]*>[\s\S]*?<\/t[dh]>/gi) || []).map((c) =>
+                c.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()
+            );
+            if (cells.length < 2) continue;
+
+            if (/^Total$/i.test(cells[0])) {
+                const tot = parseFarsideNumber(cells[cells.length - 1]);
+                if (tot != null) allTimeTotalUsdM = Number(tot.toFixed(1));
+                continue;
+            }
+
+            const dateMatch = cells[0].match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+            if (!dateMatch) continue;
+
+            const [, dd, monStr, yyyy] = dateMatch;
+            const mm = FARSIDE_MONTH_MAP[monStr];
+            if (!mm) continue;
+
+            // Check if row has any real reported issuer numbers (skip all-dash pending today row)
+            const hasReportedFlow = cells.slice(1, -1).some((c) => parseFarsideNumber(c) != null);
+            const totalVal = parseFarsideNumber(cells[cells.length - 1]);
+            if (yyyy === '2026' && totalVal != null && hasReportedFlow) {
+                const monthKey = `26.${mm}`;
+                const isoDate = `${yyyy}-${mm}-${dd.padStart(2, '0')}`;
+                monthlyMap.set(monthKey, Number(((monthlyMap.get(monthKey) || 0) + totalVal).toFixed(1)));
+                tradingDaysMap.set(monthKey, (tradingDaysMap.get(monthKey) || 0) + 1);
+                lastDate = isoDate;
+                daily2026.push({ date: isoDate, netFlowUsdM: Number(totalVal.toFixed(1)) });
+            }
+        }
+
+        return {
+            available: true,
+            sourceUrl: url,
+            monthlyMap,
+            tradingDaysMap,
+            lastDate,
+            allTimeTotalUsdM,
+            recentDaily: daily2026.slice(-5),
+            error: null
+        };
+    } catch (err) {
+        console.error(`[CryptoInstitutional] Farside fetch failed (${url}):`, err?.message || err);
+        return {
+            available: false,
+            sourceUrl: url,
+            monthlyMap: new Map(),
+            tradingDaysMap: new Map(),
+            lastDate: null,
+            allTimeTotalUsdM: null,
+            recentDaily: [],
+            error: err?.message || 'Farside fetch failed'
+        };
+    }
+};
+
+const CRYPTO_INSTITUTIONAL_BASELINE = [
+    {
+        id: 'btc',
+        symbol: 'BTC',
+        yahooSymbol: 'BTC-USD',
+        name: 'Bitcoin',
+        color: '#F7931A',
+        circulatingSupply: 19950000,
+        asOf: '2026-12-03',
+        farsideUrl: 'https://farside.co.uk/bitcoin-etf-flow-all-data/',
+        farsideDisplayUrl: 'https://farside.co.uk/btc/',
+        farsideNote: '미국 현물 BTC ETF 12개 펀드 일별 순유출입 실시간 집계 (US$M)',
+        etfStatus: '미국 현물 ETF 12개 상장 (IBIT, FBTC, GBTC 등)',
+        summary: '지표 A(ETF 전체 ~1.22M BTC)와 지표 B(기업 자기자산 1.26M + 13F 기관 ETF 지분 ~328K)를 분리 집계 · 11월 역대 최대 ETF 유출(-$6.20B) 후 12/2 반등',
+        // Metric A: Total coins held by ETF / Trust vehicles (Institutional + Retail combined)
+        etfFundTotal: {
+            totalCoins: 1220000,
+            sourceLabel: '운용사 공식 일일 보유량 (IBIT·FBTC·GBTC 등) + Farside 교차검증',
+            sourceUrl: 'https://www.ishares.com/us/products/333011/ishares-bitcoin-trust',
+            note: '기관·개인 보유분이 모두 합산된 상품 전체 수탁 잔고 (지표 B와 중복 합산 금지)'
+        },
+        // Metric B: Institutional-managed estimate (Corporate self-custody + ETF * 13F institutional share)
+        institutionalBreakdown: {
+            corporateSelfCustodyCoins: 1260000,
+            etf13fSharePct: 27.0,
+            etf13fIndirectCoins: 328000,
+            otherDisclosedFundCoins: 0
+        },
+        estimate: {
+            minHoldings: 1445000,
+            reportedHoldings: 1588000,
+            maxHoldings: 1745000,
+            minNote: '13F 내 헤지·베이시스 트레이드 할인 + Q4 ETF 순유출의 높은 비중을 기관 매도로 보수 가정',
+            reportedNote: '기업 자기자산(1,260K) + 현물 ETF 잔고 × 13F 기관 비율(~27%, 328K) · 이중집계 0%',
+            maxNote: 'Q4 유출 주로 리테일 귀속 가정 + $100M 미만·해외 미신고 기관 여지 반영'
+        },
+        // Strictly quarterly confirmed 13F / SEC snapshots + Q4 current scenario (ZERO monthly interpolation)
+        quarterly13fSeries: [
+            { period: '26 Q1', dateLabel: '2026-03-31', minHoldings: null, reportedHoldings: 1465000, maxHoldings: null, isQ4Scenario: false, event: 'Q1 13F 확정 · 직전 분기 대비 13F 순매도 구간 vs Strategy 매집 지속' },
+            { period: '26 Q2', dateLabel: '2026-06-30', minHoldings: null, reportedHoldings: 1518000, maxHoldings: null, isQ4Scenario: false, event: 'Q2 13F 확정 · 6월 ETF -$4.51B 유출에도 상장사 트레저리 확대' },
+            { period: '26 Q3 (13F)', dateLabel: '2026-09-30', minHoldings: 1616500, reportedHoldings: 1616500, maxHoldings: 1616500, isQ4Scenario: false, event: 'Q3 13F 확정 (356,491 BTC, +49,229 BTC 순증) + 기업 자기자산 확정 기준점' },
+            { period: '26 Q4 현재', dateLabel: '2026-12-03', minHoldings: 1445000, reportedHoldings: 1588000, maxHoldings: 1745000, isQ4Scenario: true, event: 'Q4 13F 미공시 (2027-02-16 마감) · 10~12월 ETF 유출 중 기관 귀속 시나리오 범위' }
+        ],
+        adjustments: [
+            {
+                metricLayer: 'A',
+                category: '지표 A · ETF 전체',
+                label: '미국 현물 BTC ETF 12개 펀드 전체 수탁 잔고 (기관+개인)',
+                deltaCoins: 1220000,
+                asOf: '2026-12-02',
+                sourcePriority: '① 운용사 공식 보유량',
+                sourceName: 'BlackRock iShares / Fidelity / Grayscale',
+                sourceUrl: 'https://www.ishares.com/us/products/333011/ishares-bitcoin-trust',
+                note: '별도 지표로 분리 표시 (기관 추정량 지표 B에 중복 합산하지 않음)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 기업 자기자산',
+                label: '상장 기업 자기자산 트레저리 (Strategy 852,500 BTC 포함)',
+                deltaCoins: 1260000,
+                asOf: '2026-11-30',
+                sourcePriority: '② SEC 8-K / 10-Q',
+                sourceName: 'SEC EDGAR (Strategy 8-K 등)',
+                sourceUrl: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+                note: '거래소 고객 수탁자산 제외, 기업 재무제표 자기자산 기준'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 13F 간접 지분',
+                label: 'SEC 13F 기관 운용사 BTC ETF 보유 (Q3 확정 356,491 BTC → Q4 가감)',
+                deltaCoins: 328000,
+                asOf: '2026-09-30 → 12-02',
+                sourcePriority: '② SEC 13F + ④ Farside',
+                sourceName: 'SEC Form 13F / Galaxy Research / Farside',
+                sourceUrl: 'https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets',
+                note: 'ETF 전체 보유량 × 13F 기관 비율(~27%) 적용, Q4 유출 기관 귀속분 추정 차감'
+            }
+        ]
+    },
+    {
+        id: 'eth',
+        symbol: 'ETH',
+        yahooSymbol: 'ETH-USD',
+        name: 'Ethereum',
+        color: '#627EEA',
+        circulatingSupply: 122300000,
+        asOf: '2026-12-03',
+        farsideUrl: 'https://farside.co.uk/ethereum-etf-flow-all-data/',
+        farsideDisplayUrl: 'https://farside.co.uk/eth/',
+        farsideNote: '미국 현물 ETH ETF 11개 펀드 일별 순유출입 실시간 집계 (US$M)',
+        etfStatus: '미국 현물 ETF 다수 상장 (ETHA, FETH, ETHE, ETH 등)',
+        summary: '지표 A(ETF 전체 ~4.85M ETH) vs 지표 B(BMNR 6.09M + SBET 897K 자기자산 + 13F 기관 ETF 지분 ~1.53M) · 10~12월 ETF 연속 유출',
+        etfFundTotal: {
+            totalCoins: 4850000,
+            sourceLabel: '운용사 공식 일일 보유량 (ETHA·ETHE·FETH 등) + Farside 교차검증',
+            sourceUrl: 'https://www.ishares.com/us/products/337614/ishares-ethereum-trust-etf',
+            note: '기관·개인 합산 현물 ETH ETF 전체 수탁 잔고 (지표 B와 분리 표시)'
+        },
+        institutionalBreakdown: {
+            corporateSelfCustodyCoins: 6990100,
+            etf13fSharePct: 32.0,
+            etf13fIndirectCoins: 1529900,
+            otherDisclosedFundCoins: 0
+        },
+        estimate: {
+            minHoldings: 7780000,
+            reportedHoldings: 8520000,
+            maxHoldings: 9580000,
+            minNote: 'BMNR·SBET 자기자산 + 13F 헤지 차감 및 10~12월 ETF 순유출 보수적 기관 귀속 반영',
+            reportedNote: '기업 자기자산(6.99M) + 현물 ETF 잔고 × 13F 기관 비율(~32%, 1.53M) · 이중집계 0%',
+            maxNote: 'Q4 유출 주로 리테일 귀속 + 13F 미신고 해외·직접 스테이킹 기관 물량 포함'
+        },
+        quarterly13fSeries: [
+            { period: '26 Q1', dateLabel: '2026-03-31', minHoldings: null, reportedHoldings: 4950000, maxHoldings: null, isQ4Scenario: false, event: 'Q1 13F/10-Q 확정 · 초기 상장사 ETH 트레저리 구축' },
+            { period: '26 Q2', dateLabel: '2026-06-30', minHoldings: null, reportedHoldings: 6780000, maxHoldings: null, isQ4Scenario: false, event: 'Q2 13F/10-Q 확정 · BMNR·SBET 대규모 ETH 매집 가속' },
+            { period: '26 Q3 (13F)', dateLabel: '2026-09-30', minHoldings: 8840000, reportedHoldings: 8840000, maxHoldings: 8840000, isQ4Scenario: false, event: 'Q3 13F 확정 (Goldman Sachs ETH ETF $1.22B 6배 확대 등) + 트레저리 확정 기준점' },
+            { period: '26 Q4 현재', dateLabel: '2026-12-03', minHoldings: 7780000, reportedHoldings: 8520000, maxHoldings: 9580000, isQ4Scenario: true, event: 'Q4 13F 미공시 (2027-02-16 마감) · 10~12월 ETF -$3.10B 유출 기관 귀속 시나리오' }
+        ],
+        adjustments: [
+            {
+                metricLayer: 'A',
+                category: '지표 A · ETF 전체',
+                label: '미국 현물 ETH ETF 전체 수탁 잔고 (기관+개인)',
+                deltaCoins: 4850000,
+                asOf: '2026-12-02',
+                sourcePriority: '① 운용사 공식 보유량',
+                sourceName: 'BlackRock ETHA / Grayscale / Fidelity',
+                sourceUrl: 'https://www.ishares.com/us/products/337614/ishares-ethereum-trust-etf',
+                note: '별도 지표로 분리 표시 (지표 B에 중복 합산하지 않음)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 기업 자기자산',
+                label: 'Bitmine Immersion (NYSE: BMNR) 자기자산 ETH 보유',
+                deltaCoins: 6093204,
+                asOf: '2026-11-30',
+                sourcePriority: '② SEC 8-K / ③ IR',
+                sourceName: 'SEC EDGAR / Bitmine IR',
+                sourceUrl: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+                note: '유통량 4.98% (5,227,037 ETH 스테이킹, 무차입 자기자산)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 기업 자기자산',
+                label: 'SharpLink, Inc. (NASDAQ: SBET) 자기자산 ETH 보유',
+                deltaCoins: 896896,
+                asOf: '2026-11-30',
+                sourcePriority: '② SEC 공시 / ③ IR',
+                sourceName: 'SEC EDGAR / SharpLink Dashboard',
+                sourceUrl: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+                note: '리퀴드 스테이킹 및 자사주 매입 운용 (자기자산 기준)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 13F 간접 지분',
+                label: 'SEC 13F 기관 운용사 ETH ETF 보유 (Q3 기준 → Q4 유출 가감)',
+                deltaCoins: 1529900,
+                asOf: '2026-09-30 → 12-02',
+                sourcePriority: '② SEC 13F + ④ Farside',
+                sourceName: 'SEC Form 13F / Farside ETH Flow',
+                sourceUrl: 'https://farside.co.uk/eth/',
+                note: 'ETF 전체 보유량 × 13F 기관 비율(~32%) 적용, 10~12월 유출 기관 몫 차감'
+            }
+        ]
+    },
+    {
+        id: 'zec',
+        symbol: 'ZEC',
+        yahooSymbol: 'ZEC-USD',
+        name: 'Zcash',
+        color: '#F4B728',
+        circulatingSupply: 16400000,
+        asOf: '2026-12-03',
+        farsideUrl: 'https://farside.co.uk/zec/',
+        farsideDisplayUrl: 'https://farside.co.uk/zec/',
+        farsideNote: 'Grayscale ZCSH (2026.08.25 현물 ETP 전환) 최근 일별 순유출입 실시간 집계 (Farside 제공 구간만 표시)',
+        etfStatus: 'Grayscale Zcash ETF (NYSE Arca: ZCSH, 2026.08.25 전환)',
+        summary: '지표 A(ZCSH 전체 ~690K ZEC)와 지표 B(CYPH 자기자산 341.9K + ZCSH 기관 지분 추정 ~172.5K) 엄격 분리 · Shielded Pool 특성상 공시 기반만 사용',
+        etfFundTotal: {
+            totalCoins: 690000,
+            sourceLabel: 'Grayscale ZCSH 공식 보유량 & SEC 10-Q (zcsh-20260930.htm) 검증',
+            sourceUrl: 'https://etfs.grayscale.com/zcsh',
+            note: 'ZCSH 펀드 전체 수탁 잔고(기관+개인 합산) · 지표 B에는 기관 지분 추정치만 반영'
+        },
+        institutionalBreakdown: {
+            corporateSelfCustodyCoins: 341859,
+            etf13fSharePct: 25.0,
+            etf13fIndirectCoins: 172500,
+            otherDisclosedFundCoins: 0
+        },
+        estimate: {
+            minHoldings: 445000,
+            reportedHoldings: 514359,
+            maxHoldings: 687000,
+            minNote: 'CYPH 확정 자기자산(341.9K) + ZCSH 내 보수적 기관 지분(15%)만 인정',
+            reportedNote: 'CYPH 자기자산(341.9K) + ZCSH 전체(690K) × 기관 지분 기준 추정(25%, 172.5K)',
+            maxNote: 'CYPH 자기자산(341.9K) + ZCSH 내 DCG·기관 지분 상단(50%) 가정 (온체인 비공개 한계 반영)'
+        },
+        quarterly13fSeries: [
+            { period: '26 Q1', dateLabel: '2026-03-31', minHoldings: null, reportedHoldings: 140000, maxHoldings: null, isQ4Scenario: false, event: 'Q1 · ZCSH OTC 트러스트 시절 초기 기관 보유 추정' },
+            { period: '26 Q2', dateLabel: '2026-06-30', minHoldings: null, reportedHoldings: 155000, maxHoldings: null, isQ4Scenario: false, event: 'Q2 · 현물 ETP 전환 심사 구간' },
+            { period: '26 Q3 (13F)', dateLabel: '2026-09-30', minHoldings: 495000, reportedHoldings: 495000, maxHoldings: 495000, isQ4Scenario: false, event: 'Q3 확정 기준점 · 8/25 ZCSH 현물 ETP 전환(SEC 10-Q 검증) + CYPH 채굴·트레저리 개시' },
+            { period: '26 Q4 현재', dateLabel: '2026-12-03', minHoldings: 445000, reportedHoldings: 514359, maxHoldings: 687000, isQ4Scenario: true, event: 'Q4 13F 미공시 (전환 후 첫 전체 분기, 2027-02-16 마감) · ZCSH 기관 지분율 15%~50% 시나리오' }
+        ],
+        adjustments: [
+            {
+                metricLayer: 'A',
+                category: '지표 A · ETP 전체',
+                label: 'Grayscale Zcash ETF (NYSE Arca: ZCSH) 전체 수탁 잔고 (기관+개인)',
+                deltaCoins: 690000,
+                asOf: '2026-12-02',
+                sourcePriority: '① 운용사 공식 + ② SEC 10-Q',
+                sourceName: 'Grayscale ZCSH / SEC EDGAR',
+                sourceUrl: 'https://etfs.grayscale.com/zcsh',
+                note: '지표 A 별도 표시 (ZCSH 전체를 기관 보유량에 그대로 합산하지 않음)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 기업 자기자산',
+                label: 'Cypherpunk Technologies (NASDAQ: CYPH) 자기자산 ZEC 보유',
+                deltaCoins: 341859,
+                asOf: '2026-11-20',
+                sourcePriority: '② SEC 공시 / ③ IR',
+                sourceName: 'SEC EDGAR / Cypherpunk IR',
+                sourceUrl: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+                note: '유통량 2.01% (11월 중순 +3,776 ZEC 추가 매입 + 테네시 15MW 채굴)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · ETP 기관 지분',
+                label: 'ZCSH 내 기관 운용사 간접 지분 추정 (690K × 25% 기준)',
+                deltaCoins: 172500,
+                asOf: '2026-09-30 → 12-02',
+                sourcePriority: '② SEC 13F(초기) + ④ Farside',
+                sourceName: 'SEC EDGAR (ZCSH 10-Q) / Farside ZEC',
+                sourceUrl: 'https://www.sec.gov/Archives/edgar/data/1720265/000172026526000013/zcsh-20260930.htm',
+                note: '8/25 전환 직후로 13F 표본 초기 단계 → Q4 13F(2027-02-16)에서 기관 비율 확정 예정'
+            }
+        ]
+    },
+    {
+        id: 'ltc',
+        symbol: 'LTC',
+        yahooSymbol: 'LTC-USD',
+        name: 'Litecoin',
+        color: '#345D9D',
+        circulatingSupply: 76500000,
+        asOf: '2026-12-03',
+        farsideUrl: null,
+        farsideDisplayUrl: null,
+        farsideNote: 'Farside 일별 ETF 피드 미제공 (LTCC 소규모·보합 / LTCN은 OTC 트러스트) — 가짜 월별 보간 없이 실제 가격만 표시',
+        etfStatus: 'Canary LTCC (현물 ETF, 소규모) + Grayscale LTCN (OTC 트러스트)',
+        summary: '지표 A(LTCN+LTCC 전체 ~2.12M LTC)와 지표 B(LITS 자기자산 751.8K + 상품 내 기관 귀속 추정 ~318K) 엄격 분리 · LTCN은 OTC라 13F 포착 제한적',
+        etfFundTotal: {
+            totalCoins: 2120000,
+            sourceLabel: 'Grayscale LTCN (~1.945M LTC) + Canary LTCC (~175K LTC) 공식 공시',
+            sourceUrl: 'https://www.grayscale.com/funds/grayscale-litecoin-trust',
+            note: 'LTCN(OTC 트러스트, 연 2.5% 보수)은 개인 비중이 높고 13F 보고 제외 사례가 많아 지표 B와 반드시 분리'
+        },
+        institutionalBreakdown: {
+            corporateSelfCustodyCoins: 751798,
+            etf13fSharePct: 15.0,
+            etf13fIndirectCoins: 318000,
+            otherDisclosedFundCoins: 0
+        },
+        estimate: {
+            minHoldings: 964000,
+            reportedHoldings: 1069798,
+            maxHoldings: 1388000,
+            minNote: 'Lite Strategy(LITS) 확정 자기자산(751.8K) + LTCN·LTCC 내 기관 지분 10% 보수 추정',
+            reportedNote: 'LITS 자기자산(751.8K) + 상품 전체(2.12M) × 기관 귀속 기준 추정(15%, 318K)',
+            maxNote: 'LITS 자기자산(751.8K) + 상품 내 기관 귀속 30% 상단 + 해외 ETP 여지 포함'
+        },
+        quarterly13fSeries: [
+            { period: '26 Q1', dateLabel: '2026-03-31', minHoldings: null, reportedHoldings: 1255000, maxHoldings: null, isQ4Scenario: false, event: 'Q1 10-Q 확정 · LITS(구 MEIP) 초기 929.5K LTC 매입 + LTCC 초기' },
+            { period: '26 Q2', dateLabel: '2026-06-30', minHoldings: null, reportedHoldings: 1195000, maxHoldings: null, isQ4Scenario: false, event: 'Q2 10-Q 확정 · LTCN 연 2.5% 보수 차감 및 LITS 커버드콜 운용' },
+            { period: '26 Q3 (13F)', dateLabel: '2026-09-30', minHoldings: 1140000, reportedHoldings: 1140000, maxHoldings: 1140000, isQ4Scenario: false, event: 'Q3 확정 기준점 · 9월 말 LTCC +39K LTC 유입 vs LITS 자사주 매입 조정' },
+            { period: '26 Q4 현재', dateLabel: '2026-12-03', minHoldings: 964000, reportedHoldings: 1069798, maxHoldings: 1388000, isQ4Scenario: true, event: 'Q4 13F/10-Q 미공시 (2027-02-16 마감) · LITS 751.8K 확정 + LTCN/LTCC 기관 귀속 10%~30% 시나리오' }
+        ],
+        adjustments: [
+            {
+                metricLayer: 'A',
+                category: '지표 A · 상품 전체',
+                label: 'Grayscale LTCN (~1.945M LTC) + Canary LTCC (~175K LTC) 전체 잔고',
+                deltaCoins: 2120000,
+                asOf: '2026-12-02',
+                sourcePriority: '① 운용사 공식 + ② SEC 공시',
+                sourceName: 'Grayscale LTCN / Canary LTCC',
+                sourceUrl: 'https://www.grayscale.com/funds/grayscale-litecoin-trust',
+                note: '지표 A 별도 표시 (OTC 트러스트 전체를 기관 보유량에 그대로 합산하지 않음)'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 기업 자기자산',
+                label: 'Lite Strategy, Inc. (NASDAQ: LITS, 구 MEI Pharma) 자기자산 LTC 보유',
+                deltaCoins: 751798,
+                asOf: '2026-11-30',
+                sourcePriority: '② SEC 10-Q / ③ IR',
+                sourceName: 'SEC EDGAR / Lite Strategy IR',
+                sourceUrl: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+                note: '초기 929,548 LTC에서 커버드콜·자사주 매입 등 액티브 운용 조정 반영'
+            },
+            {
+                metricLayer: 'B',
+                category: '지표 B · 상품 기관 지분',
+                label: 'LTCN·LTCC 내 기관 운용사 귀속분 추정 (2.12M × 15% 기준)',
+                deltaCoins: 318000,
+                asOf: '2026-09-30 → 12-02',
+                sourcePriority: '② SEC 공시(OTC 13F 제한)',
+                sourceName: 'SEC EDGAR Form 13F / S-3',
+                sourceUrl: 'https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets',
+                note: 'LTCN은 OTC 트러스트라 13F 의무 보고 누락 가능 → 10%~30% 시나리오 밴드로 표현'
+            }
+        ]
+    }
+];
+
+app.get('/api/investments/crypto-institutional', async (req, res) => {
+    try {
+        const forceRefresh = req.query.refresh === '1';
+        const cacheKey = 'crypto-institutional-v5';
+        const cached = cryptoInstitutionalCache.get(cacheKey);
+        if (!forceRefresh && cached && (Date.now() - cached.timestamp < CRYPTO_INSTITUTIONAL_CACHE_TTL_MS)) {
+            return res.json(cached.payload);
+        }
+
+        const period1 = new Date(Date.now() - 16 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+        const period2 = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+        const assets = await Promise.all(
+            CRYPTO_INSTITUTIONAL_BASELINE.map(async (asset) => {
+                let price = null;
+                let change = 0;
+                let changePercent = 0;
+                let dayHigh = null;
+                let dayLow = null;
+                let marketCap = null;
+                let volume24h = null;
+                let priceHistory = [];
+                let monthlyPriceMap = new Map();
+                let quoteError = null;
+
+                const [yahooResult, farsideResult] = await Promise.all([
+                    (async () => {
+                        try {
+                            const [quote, chartData, monthlyChartData] = await Promise.all([
+                                yf.quote(asset.yahooSymbol),
+                                yf.chart(asset.yahooSymbol, { period1, period2, interval: '1d' }),
+                                yf.chart(asset.yahooSymbol, { period1: '2026-01-01', period2, interval: '1mo' })
+                            ]);
+                            return { quote, chartData, monthlyChartData, error: null };
+                        } catch (e) {
+                            console.error(`[CryptoInstitutional] Yahoo error for ${asset.yahooSymbol}:`, e?.message || e);
+                            return { quote: null, chartData: null, monthlyChartData: null, error: 'Live quote unavailable' };
+                        }
+                    })(),
+                    fetchFarsideMonthlyFlows(asset.farsideUrl)
+                ]);
+
+                if (yahooResult.error) {
+                    quoteError = yahooResult.error;
+                } else {
+                    const { quote, chartData, monthlyChartData } = yahooResult;
+                    price = quote?.regularMarketPrice != null ? Number(quote.regularMarketPrice.toFixed(2)) : null;
+                    change = quote?.regularMarketChange != null ? Number(quote.regularMarketChange.toFixed(2)) : 0;
+                    changePercent = quote?.regularMarketChangePercent != null ? Number(quote.regularMarketChangePercent.toFixed(2)) : 0;
+                    dayHigh = quote?.regularMarketDayHigh != null ? Number(quote.regularMarketDayHigh.toFixed(2)) : null;
+                    dayLow = quote?.regularMarketDayLow != null ? Number(quote.regularMarketDayLow.toFixed(2)) : null;
+                    marketCap = quote?.marketCap ?? null;
+                    volume24h = quote?.regularMarketVolume ?? null;
+
+                    const dedup = new Map();
+                    for (const row of (chartData?.quotes || [])) {
+                        if (row.close == null || Number.isNaN(row.close)) continue;
+                        const d = new Date(row.date).toISOString().split('T')[0];
+                        dedup.set(d, { date: d, close: Number(row.close.toFixed(2)) });
+                    }
+                    if (price != null) {
+                        const today = new Date().toISOString().split('T')[0];
+                        dedup.set(today, { date: today, close: price });
+                    }
+                    priceHistory = Array.from(dedup.values())
+                        .sort((a, b) => a.date.localeCompare(b.date))
+                        .slice(-14);
+
+                    for (const row of (monthlyChartData?.quotes || [])) {
+                        if (row.close == null || Number.isNaN(row.close)) continue;
+                        const d = new Date(row.date);
+                        const monthKey = `${String(d.getUTCFullYear()).slice(2)}.${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+                        monthlyPriceMap.set(monthKey, Number(row.close.toFixed(2)));
+                    }
+                    if (price != null) {
+                        const nowD = new Date();
+                        const currentMonthKey = `${String(nowD.getUTCFullYear()).slice(2)}.${String(nowD.getUTCMonth() + 1).padStart(2, '0')}`;
+                        monthlyPriceMap.set(currentMonthKey, price);
+                    }
+                }
+
+                // Build strictly real 2026 monthly series (Farside real ETF USD flow + Yahoo Finance real monthly price)
+                let ytdRunningFlow = 0;
+                const monthlyFlowSeries = MONTHS_2026.map((period) => {
+                    const hasRealFlow = farsideResult.monthlyMap.has(period);
+                    const netFlowUsdM = hasRealFlow ? farsideResult.monthlyMap.get(period) : null;
+                    if (netFlowUsdM != null) {
+                        ytdRunningFlow = Number((ytdRunningFlow + netFlowUsdM).toFixed(1));
+                    }
+                    return {
+                        period,
+                        netFlowUsdM,
+                        ytdCumulativeFlowUsdM: hasRealFlow ? ytdRunningFlow : null,
+                        tradingDays: farsideResult.tradingDaysMap.get(period) || 0,
+                        monthlyPrice: monthlyPriceMap.get(period) ?? null
+                    };
+                });
+
+                const livePrice = price ?? 0;
+                const minUsd = livePrice > 0 ? Math.round(asset.estimate.minHoldings * livePrice) : null;
+                const reportedUsd = livePrice > 0 ? Math.round(asset.estimate.reportedHoldings * livePrice) : null;
+                const maxUsd = livePrice > 0 ? Math.round(asset.estimate.maxHoldings * livePrice) : null;
+                const etfFundTotalUsd = livePrice > 0 ? Math.round(asset.etfFundTotal.totalCoins * livePrice) : null;
+
+                return {
+                    ...asset,
+                    monthlyFlowSeries,
+                    farsideMeta: {
+                        available: farsideResult.available,
+                        sourceUrl: asset.farsideDisplayUrl || asset.farsideUrl,
+                        lastDate: farsideResult.lastDate,
+                        allTimeTotalUsdM: farsideResult.allTimeTotalUsdM,
+                        recentDaily: farsideResult.recentDaily,
+                        note: asset.farsideNote,
+                        error: farsideResult.error
+                    },
+                    etfFundTotal: {
+                        ...asset.etfFundTotal,
+                        valuationUsd: etfFundTotalUsd,
+                        supplySharePct: Number(((asset.etfFundTotal.totalCoins / asset.circulatingSupply) * 100).toFixed(2))
+                    },
+                    market: {
+                        price,
+                        change,
+                        changePercent,
+                        dayHigh,
+                        dayLow,
+                        marketCap,
+                        volume24h,
+                        priceHistory,
+                        error: quoteError
+                    },
+                    valuationUsd: {
+                        min: minUsd,
+                        reported: reportedUsd,
+                        max: maxUsd
+                    },
+                    supplySharePct: {
+                        min: Number(((asset.estimate.minHoldings / asset.circulatingSupply) * 100).toFixed(2)),
+                        reported: Number(((asset.estimate.reportedHoldings / asset.circulatingSupply) * 100).toFixed(2)),
+                        max: Number(((asset.estimate.maxHoldings / asset.circulatingSupply) * 100).toFixed(2))
+                    }
+                };
+            })
+        );
+
+        const fetchedAt = new Date().toLocaleString('en-US', {
+            timeZone: 'America/New_York',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true
+        }) + ' ET';
+
+        const payload = {
+            fetchedAt,
+            dataAsOf: '2026-12-03',
+            next13fDeadline: '2027-02-16',
+            methodology: '지표 A(ETF·펀드 전체 수탁 코인)와 지표 B(기관 운용 추정량 = 기업 자기자산 + ETF 잔고 × 13F 기관 비율)를 엄격히 분리하여 이중 집계를 차단합니다. 월별 차트는 보간 없이 Farside Investors 실시간 파싱 현물 ETF 순유출입(US$M)과 Yahoo Finance 실제 월별 가격만 표시하며, 13F 기관 보유량은 실제 공시 시점(분기 말)과 Q4 미공시 시나리오 범위로 분리해 제공합니다',
+            assets
+        };
+
+        cryptoInstitutionalCache.set(cacheKey, { timestamp: Date.now(), payload });
+        res.json(payload);
+    } catch (err) {
+        console.error('Error fetching crypto institutional data:', err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
 // FRED Macro Data cache
 let macroCache = null;
 let lastMacroFetch = 0;
