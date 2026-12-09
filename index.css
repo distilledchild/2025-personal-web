@@ -13,6 +13,33 @@
   animation: fadeIn 0.3s ease-in-out;
 }
 
+.art-map-state-lift {
+  --lift-duration: 240ms;
+  --label-exit-duration: 240ms;
+  opacity: 0;
+  transform: translateY(0);
+  transition: transform var(--lift-duration) ease-out var(--label-exit-duration),
+    opacity var(--lift-duration) ease-out var(--label-exit-duration);
+}
+
+.art-map-state-lift[data-hovered="true"] {
+  opacity: 1;
+  transform: translateY(-8px);
+  transition-delay: 0ms;
+}
+
+.art-map-state-label {
+  fill: #0f172a;
+  font-weight: 500;
+  opacity: 0;
+  transition: opacity var(--label-exit-duration) ease-out;
+}
+
+.art-map-state-lift[data-hovered="true"] .art-map-state-label {
+  opacity: 1;
+  transition: opacity 140ms ease-out var(--lift-duration);
+}
+
 /* Gradient animation */
 @keyframes gradient {
   0% {

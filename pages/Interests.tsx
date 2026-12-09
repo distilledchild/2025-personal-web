@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Plane, Dumbbell, BarChart3, ChevronLeft, ChevronRight, PersonStanding, Footprints, Bike, Palette, MapPin, X, UploadCloud, Save, Loader2, Pencil, Trash2 } from 'lucide-react';
 import { ComposableMap, Geographies, Geography, Marker, Annotation } from 'react-simple-maps';
@@ -25,6 +25,8 @@ import { DataTable, DataTableColumn } from '../components/DataTable';
 import GoldMarketWorkspace from '../components/GoldMarketWorkspace';
 
 const geoUrl = "https://cdn.jsdelivr.net/npm/us-atlas@3/states-10m.json";
+const artMapWidth = 800;
+const artMapHeadingSize = 'text-2xl';
 const hiddenAnalysisIds = new Set(['2', '3']);
 
 // Mock Data for Visualizations (Topic 4)
@@ -287,6 +289,9 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
     }, []);
 
     const [hoveredState, setHoveredState] = useState<string | null>(null);
+    const [liftedStates, setLiftedStates] = useState<ReadonlySet<string>>(() => new Set());
+    const artMapRef = useRef<SVGSVGElement>(null);
+    const [artMapLabelScale, setArtMapLabelScale] = useState(1);
     const [expandedState, setExpandedState] = useState<string | null>(null);
     const [clickPosition, setClickPosition] = useState<{ x: number; y: number } | null>(null);
     const [expandedCentroid, setExpandedCentroid] = useState<{ x: number, y: number } | null>(null);
@@ -378,12 +383,28 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
     // Workout tab is publicly accessible to all users
 
     useEffect(() => {
+        const map = artMapRef.current;
+        if (activeTab !== 'art' || adminCheckLoading || !map) return;
+
+        const observer = new ResizeObserver(([entry]) => {
+            const width = entry.contentRect.width;
+            if (width > 0) {
+                // Keep label text at the heading's CSS font size as the SVG scales.
+                setArtMapLabelScale(artMapWidth / width);
+            }
+        });
+        observer.observe(map);
+        return () => observer.disconnect();
+    }, [activeTab, adminCheckLoading]);
+
+    useEffect(() => {
         if (activeTab === 'art') {
             // Reset expanded state when entering Art submenu
             setExpandedState(null);
             setClickPosition(null);
             setExpandedCentroid(null);
             setHoveredState(null);
+            setLiftedStates(new Set());
             setSelectedMuseum(null);
             setSelectedArtwork(null);
 
@@ -1371,7 +1392,7 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                         <div className="animate-fadeIn space-y-8">
                             <div className="flex justify-between items-center">
                                 <div>
-                                    <h3 className="text-2xl font-bold text-slate-900 mb-2">Art Museums</h3>
+                                    <h3 className={`${artMapHeadingSize} font-bold text-slate-900 mb-2`}>Art Museums</h3>
                                     <p className="text-slate-500 text-lg flex items-center gap-1">
                                         Explore art collections across the United States (Click
                                         <svg viewBox="0 0 24 24" className="w-6 h-6 inline-block mx-0.5">
@@ -1413,6 +1434,9 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                             }}>
                                 <div className="flex-1 w-full max-w-4xl h-[600px] overflow-visible">
                                     <ComposableMap
+                                        ref={artMapRef}
+                                        width={artMapWidth}
+                                        className="w-full"
                                         projection="geoAlbersUsa"
                                         style={{ overflow: 'visible' }}
                                         onClick={() => {
@@ -1429,11 +1453,10 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                             </filter>
                                         </defs>
                                         <Geographies geography={geoUrl}>
-                                            {({ geographies }) => {
-                                                const activeStateId = expandedState || hoveredState;
+                                            {({ geographies, path }) => {
                                                 const activeGeo = geographies.find(geo => {
-                                                    const hasMuseum = artMuseums.some(m => m.fips_code === geo.id);
-                                                    return hasMuseum && artMuseums.find(m => m.fips_code === geo.id)?.state === activeStateId;
+                                                    const museum = artMuseums.find(m => m.fips_code === geo.id);
+                                                    return museum && museum.state === expandedState;
                                                 });
                                                 const otherGeos = geographies.filter(geo => geo !== activeGeo);
 
@@ -1444,13 +1467,13 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                             const hasMuseum = artMuseums.some(m => m.fips_code === geo.id);
                                                             const museum = artMuseums.find(m => m.fips_code === geo.id);
                                                             const stateCode = museum?.state;
-                                                            const isHovered = hoveredState === stateCode && !expandedState;
-
+                                                            const showWhiteBase = !expandedState && stateCode &&
+                                                                (hoveredState === stateCode || liftedStates.has(stateCode));
                                                             return (
                                                                 <Geography
                                                                     key={geo.rsmKey}
                                                                     geography={geo}
-                                                                    fill={hasMuseum ? (isHovered ? "#FFA300" : "#FFCC80") : "#FFFFFF"}
+                                                                    fill={hasMuseum && !showWhiteBase ? "#FFCC80" : "#FFFFFF"}
                                                                     stroke="#CBD5E1"
                                                                     strokeWidth={0.5}
                                                                     data-state-code={stateCode || ''}
@@ -1460,7 +1483,9 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                         }
                                                                     }}
                                                                     onMouseLeave={() => {
-                                                                        if (!expandedState) setHoveredState(null);
+                                                                        if (!expandedState) {
+                                                                            setHoveredState(current => current === stateCode ? null : current);
+                                                                        }
                                                                     }}
                                                                     onClick={(e) => {
                                                                         if (hasMuseum && !expandedState && stateCode) {
@@ -1485,14 +1510,10 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                     style={{
                                                                         default: {
                                                                             outline: "none",
-                                                                            filter: isHovered ? "url(#state-shadow)" : "none",
-                                                                            transition: "fill 0.5s ease",
                                                                             cursor: hasMuseum ? "pointer" : "default"
                                                                         },
                                                                         hover: {
                                                                             outline: "none",
-                                                                            filter: hasMuseum && !expandedState ? "url(#state-shadow)" : "none",
-                                                                            transition: "fill 0.5s ease",
                                                                             cursor: hasMuseum ? "pointer" : "default"
                                                                         },
                                                                         pressed: { outline: "none" }
@@ -1501,150 +1522,83 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                             );
                                                         })}
 
-                                                        {/* Foreground layer: active/expanded state */}
+                                                        <g pointerEvents="none" aria-hidden="true" visibility={expandedState ? 'hidden' : undefined}>
+                                                            {geographies.map(geo => {
+                                                                const museum = artMuseums.find(m => m.fips_code === geo.id);
+                                                                if (!museum) return null;
+
+                                                                const [x, y] = path.centroid(geo);
+                                                                const isHovered = !expandedState && hoveredState === museum.state;
+                                                                return (
+                                                                    <g
+                                                                        key={geo.rsmKey}
+                                                                        className="art-map-state-lift"
+                                                                        data-hovered={isHovered}
+                                                                        onTransitionStart={event => {
+                                                                            if (event.target !== event.currentTarget || event.propertyName !== 'transform' || !isHovered) return;
+                                                                            setLiftedStates(current => current.has(museum.state) ? current : new Set([...current, museum.state]));
+                                                                        }}
+                                                                        onTransitionEnd={event => {
+                                                                            if (event.target !== event.currentTarget || event.propertyName !== 'transform' || isHovered) return;
+                                                                            setLiftedStates(current => {
+                                                                                const next = new Set(current);
+                                                                                return next.delete(museum.state) ? next : current;
+                                                                            });
+                                                                        }}
+                                                                    >
+                                                                        <path
+                                                                            d={geo.svgPath}
+                                                                            fill="#FFA300"
+                                                                            filter="url(#state-shadow)"
+                                                                        />
+                                                                        {Number.isFinite(x) && Number.isFinite(y) && (
+                                                                            <text
+                                                                                className={`${artMapHeadingSize} art-map-state-label`}
+                                                                                transform={`translate(${x} ${y}) scale(${artMapLabelScale})`}
+                                                                                textAnchor="middle"
+                                                                                dominantBaseline="central"
+                                                                            >
+                                                                                {geo.properties.name}
+                                                                            </text>
+                                                                        )}
+                                                                    </g>
+                                                                );
+                                                            })}
+                                                        </g>
+
+                                                        {/* Foreground layer: expanded state and museum pins */}
                                                         {activeGeo && (() => {
                                                             const museum = artMuseums.find(m => m.fips_code === activeGeo.id);
                                                             const stateCode = museum?.state;
                                                             const stateMuseums = artMuseums.filter(m => m.state === stateCode);
-                                                            const isExpanded = expandedState === stateCode;
-                                                            const isHovered = hoveredState === stateCode && !expandedState;
-
-                                                            // Use stored expandedCentroid if available (for consistency), otherwise calculate
-                                                            let cx = 0, cy = 0;
-                                                            if (isExpanded && expandedCentroid) {
-                                                                cx = expandedCentroid.x;
-                                                                cy = expandedCentroid.y;
-                                                            } else {
-                                                                const centroid = geoCentroid(activeGeo);
-                                                                const proj = projection(centroid);
-                                                                if (proj) {
-                                                                    cx = proj[0];
-                                                                    cy = proj[1];
-                                                                }
-                                                            }
-
-                                                            let transform = "";
-                                                            let opacity = 1;
-
-                                                            if (isExpanded && clickPosition && (cx !== 0 || cy !== 0)) {
-                                                                const { x, y } = clickPosition;
-                                                                // Move centroid to cursor position (x,y), then scale 2x
-                                                                transform = `translate(${x}px, ${y}px) scale(2) translate(${-cx}px, ${-cy}px)`;
-                                                            } else if (!isExpanded && !isHovered) {
-                                                                // Fade out when collapsing
-                                                                opacity = 0;
-                                                            }
+                                                            const centroid = expandedCentroid ?? (() => {
+                                                                const projected = projection(geoCentroid(activeGeo));
+                                                                return projected && { x: projected[0], y: projected[1] };
+                                                            })();
+                                                            const transform = clickPosition && centroid
+                                                                ? `translate(${clickPosition.x}px, ${clickPosition.y}px) scale(2) translate(${-centroid.x}px, ${-centroid.y}px)`
+                                                                : undefined;
 
                                                             return (
-                                                                <g style={{
-                                                                    transform,
-                                                                    opacity,
-                                                                    transition: isExpanded ? 'transform 0.5s ease-out, opacity 0.3s ease-out' : 'opacity 0.3s ease-out',
-                                                                    pointerEvents: 'auto'
-                                                                }}>
+                                                                <g style={{ transform, transition: "transform 0.5s ease-out" }}>
                                                                     <Geography
                                                                         key={activeGeo.rsmKey + "-active"}
                                                                         geography={activeGeo}
-                                                                        fill={isExpanded ? "#FFA300" : (isHovered ? "#FFA300" : "#FFCC80")}
+                                                                        fill="#FFA300"
                                                                         stroke="#CBD5E1"
-                                                                        strokeWidth={isExpanded ? 0.25 : 0.5}
-                                                                        data-state-code={stateCode || ''}
-                                                                        onClick={(e) => {
-                                                                            e.stopPropagation();
-                                                                            if (!expandedState && stateCode) {
-                                                                                const svg = e.currentTarget.ownerSVGElement;
-                                                                                let clickX = 0;
-                                                                                let clickY = 0;
-
-                                                                                if (svg) {
-                                                                                    const pt = svg.createSVGPoint();
-                                                                                    pt.x = e.clientX;
-                                                                                    pt.y = e.clientY;
-                                                                                    const svgP = pt.matrixTransform(svg.getScreenCTM()!.inverse());
-                                                                                    clickX = svgP.x;
-                                                                                    clickY = svgP.y;
-                                                                                    setClickPosition({
-                                                                                        x: clickX,
-                                                                                        y: clickY
-                                                                                    });
-                                                                                }
-                                                                                setExpandedState(stateCode);
-
-                                                                                // Calculate and store centroid for consistency
-                                                                                const centroid = geoCentroid(activeGeo);
-                                                                                const projCentroid = projection(centroid);
-                                                                                if (projCentroid) {
-                                                                                    const [cx, cy] = projCentroid;
-                                                                                    setExpandedCentroid({ x: cx, y: cy });
-
-                                                                                    // Alert for Expanded Coordinates (after animation)
-                                                                                    setTimeout(() => {
-                                                                                        let msg = `[Expanded State: ${stateCode}]\n`;
-                                                                                        msg += `New Centroid (Click Pos): (${clickX.toFixed(1)}, ${clickY.toFixed(1)})\n`;
-
-                                                                                        stateMuseums.forEach(m => {
-                                                                                            if (m.coordinates) {
-                                                                                                const proj = projection(m.coordinates);
-                                                                                                if (proj) {
-                                                                                                    const [mx, my] = proj;
-                                                                                                    // Calculate transformed position: Click + (City - Centroid) * 2
-                                                                                                    const exX = clickX + (mx - cx) * 2;
-                                                                                                    const exY = clickY + (my - cy) * 2;
-                                                                                                    msg += `City ${m.city}: (${exX.toFixed(1)}, ${exY.toFixed(1)})\n`;
-                                                                                                }
-                                                                                            }
-                                                                                        });
-                                                                                    }, 550); // Wait for 0.5s transition
-                                                                                }
-                                                                            }
-                                                                        }}
-                                                                        onMouseEnter={() => {
-                                                                            if (!expandedState && stateCode) {
-                                                                                setHoveredState(stateCode);
-
-                                                                                // Alert for Hover Coordinates
-                                                                                // Use current centroid calculation for hover
-                                                                                const centroid = geoCentroid(activeGeo);
-                                                                                const projCentroid = projection(centroid);
-                                                                                if (projCentroid) {
-                                                                                    const [cx, cy] = projCentroid;
-                                                                                    let msg = `[Hover State: ${stateCode}]\n`;
-                                                                                    msg += `Centroid: (${cx.toFixed(1)}, ${cy.toFixed(1)})\n`;
-
-                                                                                    stateMuseums.forEach(m => {
-                                                                                        if (m.coordinates) {
-                                                                                            const proj = projection(m.coordinates);
-                                                                                            if (proj) {
-                                                                                                const [mx, my] = proj;
-                                                                                                msg += `City ${m.city}: (${mx.toFixed(1)}, ${my.toFixed(1)})\n`;
-                                                                                            }
-                                                                                        }
-                                                                                    });
-                                                                                }
-                                                                            }
-                                                                        }}
-                                                                        onMouseLeave={() => {
-                                                                            if (!expandedState) setHoveredState(null);
-                                                                        }}
+                                                                        strokeWidth={0.25}
+                                                                        data-state-code={stateCode || ""}
+                                                                        onClick={e => e.stopPropagation()}
+                                                                        filter="url(#state-shadow)"
                                                                         style={{
-                                                                            default: {
-                                                                                outline: "none",
-                                                                                filter: (isHovered || isExpanded) ? "url(#state-shadow)" : "none",
-                                                                                transition: "fill 0.5s ease, filter 0.3s ease",
-                                                                                cursor: isExpanded ? "default" : "pointer"
-                                                                            },
-                                                                            hover: {
-                                                                                outline: "none",
-                                                                                filter: "url(#state-shadow)",
-                                                                                transition: "fill 0.5s ease, filter 0.3s ease",
-                                                                                cursor: isExpanded ? "default" : "pointer"
-                                                                            },
+                                                                            default: { outline: "none", cursor: "default" },
+                                                                            hover: { outline: "none", cursor: "default" },
                                                                             pressed: { outline: "none" }
                                                                         }}
                                                                     />
 
                                                                     {/* Museum Pins - only show when expanded */}
-                                                                    {isExpanded && (() => {
+                                                                    {(() => {
                                                                         // Offset pins for museums that share city coordinates.
                                                                         const groupedMuseums = stateMuseums.reduce<Record<string, ArtMuseum[]>>((acc, museum: ArtMuseum) => {
                                                                             if (!museum.coordinates) return acc;
