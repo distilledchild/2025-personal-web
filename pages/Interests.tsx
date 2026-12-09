@@ -46,7 +46,6 @@ interface ArtMuseum {
     state: string;
     coordinates?: [number, number];
     fips_code?: string;
-    artworks?: string[];
 }
 
 // State info interface and data
@@ -302,7 +301,9 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
     const itemsPerPage = 5;
 
     const [artMuseums, setArtMuseums] = useState<ArtMuseum[]>([]);
+    const [museumArtworks, setMuseumArtworks] = useState<string[]>([]);
     const [loadingArtworks, setLoadingArtworks] = useState(false);
+    const [artworksError, setArtworksError] = useState(false);
     const [isAdminUser, setIsAdminUser] = useState(false);
     const [isWorkoutScreenshotDragging, setIsWorkoutScreenshotDragging] = useState(false);
     const [workoutScreenshotDraft, setWorkoutScreenshotDraft] = useState<WorkoutScreenshotDraft | null>(null);
@@ -602,33 +603,42 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
     };
 
 
-    // Handler for museum pin click - loads artworks lazily
-    const handleMuseumClick = async (museum: ArtMuseum) => {
-        // Set the museum first to show the modal immediately
+    const handleMuseumClick = (museum: ArtMuseum) => {
+        setMuseumArtworks([]);
+        setArtworksError(false);
+        setLoadingArtworks(true);
         setSelectedMuseum(museum);
-
-        // If artworks not yet loaded, fetch them
-        if (!museum.artworks || museum.artworks.length === 0) {
-            setLoadingArtworks(true);
-            try {
-                const response = await fetch(`${API_URL}/api/interests/art-museums/${museum.museum_code}/artworks`);
-                if (response.ok) {
-                    const data = await response.json();
-                    // Update the museum with loaded artworks
-                    const updatedMuseum = { ...museum, artworks: data.artworks };
-                    setSelectedMuseum(updatedMuseum);
-                    // Also update in artMuseums state for caching
-                    setArtMuseums(prev => prev.map(m =>
-                        m.museum_code === museum.museum_code ? updatedMuseum : m
-                    ));
-                }
-            } catch (error) {
-                console.error('Failed to fetch artworks:', error);
-            } finally {
-                setLoadingArtworks(false);
-            }
-        }
     };
+
+    useEffect(() => {
+        if (!selectedMuseum) return;
+
+        const controller = new AbortController();
+        const museumCode = encodeURIComponent(selectedMuseum.museum_code);
+
+        const fetchArtworks = async () => {
+            try {
+                const response = await fetch(`${API_URL}/api/interests/art-museums/${museumCode}/artworks`, {
+                    cache: "no-store",
+                    signal: controller.signal,
+                });
+                if (!response.ok) throw new Error(`Failed to fetch artworks (${response.status})`);
+
+                const data = await response.json();
+                if (!controller.signal.aborted) setMuseumArtworks(data.artworks);
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    console.error("Failed to fetch artworks:", error);
+                    setArtworksError(true);
+                }
+            } finally {
+                if (!controller.signal.aborted) setLoadingArtworks(false);
+            }
+        };
+
+        void fetchArtworks();
+        return () => controller.abort();
+    }, [selectedMuseum]);
 
     useEffect(() => {
         const fetchStates = async () => {
@@ -1635,73 +1645,81 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
 
                                                                     {/* Museum Pins - only show when expanded */}
                                                                     {isExpanded && (() => {
-                                                                        // 1. Group museums by exact coordinates (backend data might have dupes or same-building museums)
+                                                                        // Offset pins for museums that share city coordinates.
                                                                         const groupedMuseums = stateMuseums.reduce<Record<string, ArtMuseum[]>>((acc, museum: ArtMuseum) => {
                                                                             if (!museum.coordinates) return acc;
                                                                             const key = `${museum.coordinates[0]},${museum.coordinates[1]}`;
                                                                             if (!acc[key]) {
                                                                                 acc[key] = [];
                                                                             }
-                                                                            acc[key].push(museum);
+                                                                            if (!acc[key].some(entry => entry.museum_code === museum.museum_code)) {
+                                                                                acc[key].push(museum);
+                                                                            }
                                                                             return acc;
                                                                         }, {});
 
-                                                                        return Object.entries(groupedMuseums).map(([coordKey, museums], idx) => {
-                                                                            const museum = museums[0]; // Use first museum for pin location
+                                                                        return Object.entries(groupedMuseums).flatMap(([coordKey, museums]) =>
+                                                                            museums.map((museum, index) => {
+                                                                                const pinId = `${coordKey}-${museum.museum_code}`;
+                                                                                const offset = (index - (museums.length - 1) / 2) * 12;
 
-                                                                            // Use coordKey as hover identifier
-                                                                            const pinId = coordKey;
-                                                                            // Click on museum with artworks, or first one if none have artworks
-                                                                            const museumToOpen = museums.find((m: ArtMuseum) => m.artworks && m.artworks.length > 0) || museums[0];
-
-                                                                            return (
-                                                                                <Marker key={museum._id || `museum-${coordKey}`} coordinates={museum.coordinates as [number, number]}>
-                                                                                    <g
-                                                                                        transform="scale(0.5) translate(-12, -24)"
-                                                                                        onMouseEnter={() => setHoveredPin(pinId)}
-                                                                                        onMouseLeave={() => setHoveredPin(null)}
-                                                                                        onClick={() => handleMuseumClick(museumToOpen)}
-                                                                                        style={{ cursor: 'pointer' }}
-                                                                                    >
-                                                                                        <path
-                                                                                            d="M12 0C7.31 0 3.5 3.81 3.5 8.5c0 6.12 8.5 15.5 8.5 15.5s8.5-9.38 8.5-15.5C20.5 3.81 16.69 0 12 0zm0 11.75c-1.79 0-3.25-1.46-3.25-3.25S10.21 5.25 12 5.25s3.25 1.46 3.25 3.25-1.46 3.25-3.25 3.25z"
-                                                                                            fill="#DC2626"
-                                                                                            stroke="#FFFFFF"
-                                                                                            strokeWidth="1"
-                                                                                            style={{ pointerEvents: 'auto' }}
-                                                                                        />
-                                                                                    </g>
-                                                                                    {/* Tooltips - show first museum only */}
-                                                                                    {hoveredPin === pinId && (
-                                                                                        <g transform="translate(0, -35)">
-                                                                                            <text
-                                                                                                textAnchor="middle"
-                                                                                                y={-10}
-                                                                                                style={{
-                                                                                                    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-                                                                                                    fill: '#000',
-                                                                                                    fontWeight: '600',
-                                                                                                    fontSize: '11px'
-                                                                                                }}
-                                                                                            >
-                                                                                                {museumToOpen.museum_name}
-                                                                                            </text>
-                                                                                            <text
-                                                                                                textAnchor="middle"
-                                                                                                y={0}
-                                                                                                style={{
-                                                                                                    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-                                                                                                    fill: '#64748b',
-                                                                                                    fontSize: '10px'
-                                                                                                }}
-                                                                                            >
-                                                                                                {museum.city_name || museum.city}
-                                                                                            </text>
+                                                                                return (
+                                                                                    <Marker key={museum._id || pinId} coordinates={museum.coordinates as [number, number]}>
+                                                                                        <g
+                                                                                            transform={`translate(${offset}, 0) scale(0.5) translate(-12, -24)`}
+                                                                                            onMouseEnter={() => setHoveredPin(pinId)}
+                                                                                            onMouseLeave={() => setHoveredPin(null)}
+                                                                                            onClick={() => handleMuseumClick(museum)}
+                                                                                            role="button"
+                                                                                            tabIndex={0}
+                                                                                            aria-label={museum.museum_name}
+                                                                                            onKeyDown={event => {
+                                                                                                if (event.key === "Enter" || event.key === " ") {
+                                                                                                    event.preventDefault();
+                                                                                                    handleMuseumClick(museum);
+                                                                                                }
+                                                                                            }}
+                                                                                            style={{ cursor: 'pointer' }}
+                                                                                        >
+                                                                                            <path
+                                                                                                d="M12 0C7.31 0 3.5 3.81 3.5 8.5c0 6.12 8.5 15.5 8.5 15.5s8.5-9.38 8.5-15.5C20.5 3.81 16.69 0 12 0zm0 11.75c-1.79 0-3.25-1.46-3.25-3.25S10.21 5.25 12 5.25s3.25 1.46 3.25 3.25-1.46 3.25-3.25 3.25z"
+                                                                                                fill="#DC2626"
+                                                                                                stroke="#FFFFFF"
+                                                                                                strokeWidth="1"
+                                                                                                style={{ pointerEvents: 'auto' }}
+                                                                                            />
                                                                                         </g>
-                                                                                    )}
-                                                                                </Marker>
-                                                                            );
-                                                                        });
+                                                                                        {hoveredPin === pinId && (
+                                                                                            <g transform={`translate(${offset}, -35)`} pointerEvents="none">
+                                                                                                <text
+                                                                                                    textAnchor="middle"
+                                                                                                    y={-10}
+                                                                                                    style={{
+                                                                                                        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                                                                                        fill: '#000',
+                                                                                                        fontWeight: '600',
+                                                                                                        fontSize: '11px'
+                                                                                                    }}
+                                                                                                >
+                                                                                                    {museum.museum_name}
+                                                                                                </text>
+                                                                                                <text
+                                                                                                    textAnchor="middle"
+                                                                                                    y={0}
+                                                                                                    style={{
+                                                                                                        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                                                                                        fill: '#64748b',
+                                                                                                        fontSize: '10px'
+                                                                                                    }}
+                                                                                                >
+                                                                                                    {museum.city_name || museum.city}
+                                                                                                </text>
+                                                                                            </g>
+                                                                                        )}
+                                                                                    </Marker>
+                                                                                );
+                                                                            })
+                                                                        );
                                                                     })()}
                                                                 </g>
                                                             );
@@ -1779,10 +1797,10 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                             <X size={24} />
                         </button>
 
-                        {/* Masonry Layout */}
                         <div className="w-full h-full overflow-y-auto scrollbar-hide p-6 pt-16">
+                            <h2 className="mb-4 text-xl font-bold text-slate-900">{selectedMuseum.museum_name}</h2>
                             <div className="columns-4 gap-1">
-                                {selectedMuseum.artworks && selectedMuseum.artworks.length > 0 ? selectedMuseum.artworks.map((artwork, index) => {
+                                {museumArtworks.length > 0 ? museumArtworks.map((artwork, index) => {
                                     // Generate random scale between 0.6 and 1.0 for variety
                                     const randomScale = 0.6 + (Math.sin(index * 12345) * 0.5 + 0.5) * 0.4;
                                     // Generate random X-axis offset for staggered effect
@@ -1815,7 +1833,9 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                         <p className="text-slate-500">Loading artworks...</p>
                                     </div>
                                 ) : (
-                                    <p className="text-slate-500">No artworks available</p>
+                                    <p role="status" className="text-slate-500">
+                                        {artworksError ? "Could not load artworks. Reopen this gallery to try again." : "No artworks available"}
+                                    </p>
                                 )}
                             </div>
                         </div>
@@ -1844,8 +1864,8 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
 
                     {/* Navigation Buttons */}
                     {(() => {
-                        const currentIndex = selectedMuseum.artworks?.indexOf(selectedArtwork) ?? -1;
-                        const totalArtworks = selectedMuseum.artworks?.length ?? 0;
+                        const currentIndex = museumArtworks.indexOf(selectedArtwork);
+                        const totalArtworks = museumArtworks.length;
                         const isFirst = currentIndex <= 0;
                         const isLast = currentIndex >= totalArtworks - 1;
 
@@ -1855,8 +1875,8 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        if (!isFirst && selectedMuseum.artworks) {
-                                            setSelectedArtwork(selectedMuseum.artworks[currentIndex - 1]);
+                                        if (!isFirst) {
+                                            setSelectedArtwork(museumArtworks[currentIndex - 1]);
                                         }
                                     }}
                                     disabled={isFirst}
@@ -1873,8 +1893,8 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        if (!isLast && selectedMuseum.artworks) {
-                                            setSelectedArtwork(selectedMuseum.artworks[currentIndex + 1]);
+                                        if (!isLast) {
+                                            setSelectedArtwork(museumArtworks[currentIndex + 1]);
                                         }
                                     }}
                                     disabled={isLast}

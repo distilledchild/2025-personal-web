@@ -253,16 +253,29 @@ const artMuseumSchema = new mongoose.Schema({
 
 const ArtMuseum = mongoose.model('ArtMuseum', artMuseumSchema);
 
-
+// The LACMA gallery already exists in GCS. Keep it on the map while its
+// museum and city records are absent from MongoDB.
+const lacmaMapEntry = {
+    museum_code: 'LACMA',
+    museum_name: 'Los Angeles County Museum of Art',
+    city_code: 'LAX',
+    city_name: 'Los Angeles',
+    state: 'CA',
+    show: 'Y',
+    coordinates: [-118.35916666666667, 34.06333333333333],
+    fips_code: '06',
+    artworks: []
+};
 
 // Get Art Museums with City Data
 app.get('/api/interests/art-museums', async (req, res) => {
     try {
-        // Filter museums where show='Y'
-        const museums = await ArtMuseum.find({ show: 'Y' });
-
-        // Google Cloud Storage bucket configuration
-        const GCS_BUCKET_NAME = process.env.GCS_BUCKET_NAME || 'distilledchild';
+        // Include hidden LACMA records in the lookup so the fallback honors
+        // an explicit visibility setting.
+        const records = await ArtMuseum.find({
+            $or: [{ show: 'Y' }, { museum_code: lacmaMapEntry.museum_code }]
+        });
+        const museums = records.filter(museum => museum.show === 'Y');
 
         // Enrich museums with city data (coordinates and full name) and state data (fips_code)
         const enrichedMuseums = await Promise.all(museums.map(async (museum) => {
@@ -292,6 +305,10 @@ app.get('/api/interests/art-museums', async (req, res) => {
                 artworks: [] // Loaded lazily on museum click
             };
         }));
+
+        if (!records.some(museum => museum.museum_code === lacmaMapEntry.museum_code)) {
+            enrichedMuseums.push(lacmaMapEntry);
+        }
 
         res.json(enrichedMuseums);
     } catch (err) {
