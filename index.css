@@ -40,6 +40,49 @@
   transition: opacity 140ms ease-out var(--lift-duration);
 }
 
+.art-map-state-expanded {
+  --expand-duration: 500ms;
+  will-change: transform;
+}
+
+.art-map-state-expanded-shape {
+  fill: #FFA300;
+  stroke-width: 0.4167;
+  transition: fill var(--expand-duration) ease-out,
+    stroke-width var(--expand-duration) ease-out;
+}
+
+.art-map-state-expanded[data-phase="collapsing"] .art-map-state-expanded-shape {
+  fill: #FFCC80;
+  stroke-width: 0.5;
+}
+
+.art-map-state-expanded-shadow {
+  opacity: 1;
+  transition: opacity var(--expand-duration) ease-out;
+}
+
+.art-map-state-expanded[data-phase="collapsing"] .art-map-state-expanded-shadow {
+  opacity: 0;
+}
+
+.art-map-state-pins {
+  opacity: 1;
+  transition: opacity 200ms ease-out;
+}
+
+.art-map-state-expanded[data-phase="entering"] .art-map-state-pins,
+.art-map-state-expanded[data-phase="collapsing"] .art-map-state-pins {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .art-map-state-expanded {
+    transition: transform var(--expand-duration) ease-out;
+  }
+}
+
 /* Gradient animation */
 @keyframes gradient {
   0% {

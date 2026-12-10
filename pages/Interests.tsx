@@ -27,6 +27,11 @@ import GoldMarketWorkspace from '../components/GoldMarketWorkspace';
 const geoUrl = "https://cdn.jsdelivr.net/npm/us-atlas@3/states-10m.json";
 const artMapWidth = 800;
 const artMapHeadingSize = 'text-2xl';
+const ART_MAP_HOVER_SCALE = 1;
+const ART_MAP_EXPANDED_SCALE_MULTIPLIER = 1.2;
+const ART_MAP_EXPANDED_SCALE = ART_MAP_HOVER_SCALE * ART_MAP_EXPANDED_SCALE_MULTIPLIER;
+const ART_MAP_HOVER_LIFT_Y = -8;
+const ART_MAP_TRANSITION_MS = 500;
 const hiddenAnalysisIds = new Set(['2', '3']);
 
 // Mock Data for Visualizations (Topic 4)
@@ -293,8 +298,15 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
     const artMapRef = useRef<SVGSVGElement>(null);
     const [artMapLabelScale, setArtMapLabelScale] = useState(1);
     const [expandedState, setExpandedState] = useState<string | null>(null);
-    const [clickPosition, setClickPosition] = useState<{ x: number; y: number } | null>(null);
-    const [expandedCentroid, setExpandedCentroid] = useState<{ x: number, y: number } | null>(null);
+    const [activeExpandedView, setActiveExpandedView] = useState<{
+        stateCode: string;
+        clickPosition: { x: number; y: number };
+        centroid: { x: number; y: number };
+    } | null>(null);
+    const [expandedPhase, setExpandedPhase] = useState<'idle' | 'entering' | 'expanded' | 'collapsing'>('idle');
+    const expandRafRef = useRef<number | null>(null);
+    const expandRafInnerRef = useRef<number | null>(null);
+    const collapseTimeoutRef = useRef<number | null>(null);
     const [hoveredPin, setHoveredPin] = useState<string | null>(null);
     const [selectedMuseum, setSelectedMuseum] = useState<ArtMuseum | null>(null);
     const [selectedArtwork, setSelectedArtwork] = useState<string | null>(null);
@@ -397,12 +409,112 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
         return () => observer.disconnect();
     }, [activeTab, adminCheckLoading]);
 
+    const clearArtMapTimers = () => {
+        if (expandRafRef.current !== null) {
+            window.cancelAnimationFrame(expandRafRef.current);
+            expandRafRef.current = null;
+        }
+        if (expandRafInnerRef.current !== null) {
+            window.cancelAnimationFrame(expandRafInnerRef.current);
+            expandRafInnerRef.current = null;
+        }
+        if (collapseTimeoutRef.current !== null) {
+            window.clearTimeout(collapseTimeoutRef.current);
+            collapseTimeoutRef.current = null;
+        }
+    };
+
+    const finishArtMapCollapse = () => {
+        clearArtMapTimers();
+        setActiveExpandedView(null);
+        setExpandedPhase('idle');
+    };
+
+    const startArtMapExpand = (
+        stateCode: string,
+        clickPos: { x: number; y: number },
+        centroidPos: { x: number; y: number }
+    ) => {
+        clearArtMapTimers();
+        setHoveredPin(null);
+        setHoveredState(null);
+        setLiftedStates(new Set());
+        setExpandedState(stateCode);
+        setActiveExpandedView({
+            stateCode,
+            clickPosition: clickPos,
+            centroid: centroidPos
+        });
+
+        const prefersReducedMotion =
+            typeof window !== 'undefined' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+        if (prefersReducedMotion) {
+            setExpandedPhase('expanded');
+            return;
+        }
+
+        setExpandedPhase('entering');
+        expandRafRef.current = window.requestAnimationFrame(() => {
+            expandRafRef.current = null;
+            expandRafInnerRef.current = window.requestAnimationFrame(() => {
+                expandRafInnerRef.current = null;
+                setExpandedPhase(current => current === 'entering' ? 'expanded' : current);
+            });
+        });
+    };
+
+    const collapseExpandedState = (target?: Element | null) => {
+        if (!expandedState) return;
+
+        const closingState = expandedState;
+        clearArtMapTimers();
+        setExpandedState(null);
+        setHoveredPin(null);
+
+        const geography = target?.closest('[data-state-code]');
+        if (geography) {
+            const stateCode = geography.getAttribute('data-state-code');
+            const hasMuseum = Boolean(stateCode && artMuseums.some(m => m.state === stateCode));
+            if (hasMuseum && stateCode && stateCode !== closingState) {
+                setHoveredState(stateCode);
+            } else {
+                setHoveredState(null);
+            }
+        } else {
+            setHoveredState(null);
+        }
+
+        const prefersReducedMotion =
+            typeof window !== 'undefined' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+        if (prefersReducedMotion || !activeExpandedView) {
+            finishArtMapCollapse();
+            return;
+        }
+
+        setExpandedPhase('collapsing');
+        collapseTimeoutRef.current = window.setTimeout(() => {
+            finishArtMapCollapse();
+        }, ART_MAP_TRANSITION_MS + 100);
+    };
+
+    useEffect(() => {
+        return () => {
+            clearArtMapTimers();
+        };
+    }, []);
+
     useEffect(() => {
         if (activeTab === 'art') {
             // Reset expanded state when entering Art submenu
+            clearArtMapTimers();
             setExpandedState(null);
-            setClickPosition(null);
-            setExpandedCentroid(null);
+            setActiveExpandedView(null);
+            setExpandedPhase('idle');
+            setHoveredPin(null);
             setHoveredState(null);
             setLiftedStates(new Set());
             setSelectedMuseum(null);
@@ -1410,26 +1522,7 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
 
                             <div className="w-full flex flex-col md:flex-row items-start justify-center bg-slate-50 rounded-2xl border border-slate-100 p-8 overflow-visible relative gap-8" onClick={(e) => {
                                 if (expandedState) {
-                                    // Get mouse position and find if it's over a state with museums
-                                    const target = e.target as Element;
-                                    const geography = target.closest('[data-state-code]');
-
-                                    if (geography) {
-                                        const stateCode = geography.getAttribute('data-state-code');
-                                        const hasMuseum = stateCode && artMuseums.some(m => m.state === stateCode);
-
-                                        if (hasMuseum && stateCode) {
-                                            setHoveredState(stateCode);
-                                        } else {
-                                            setHoveredState(null);
-                                        }
-                                    } else {
-                                        setHoveredState(null);
-                                    }
-
-                                    setExpandedState(null);
-                                    setClickPosition(null);
-                                    setExpandedCentroid(null);
+                                    collapseExpandedState(e.target as Element);
                                 }
                             }}>
                                 <div className="flex-1 w-full max-w-4xl h-[600px] overflow-visible">
@@ -1439,13 +1532,6 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                         className="w-full"
                                         projection="geoAlbersUsa"
                                         style={{ overflow: 'visible' }}
-                                        onClick={() => {
-                                            if (expandedState) {
-                                                setExpandedState(null);
-                                                setClickPosition(null);
-                                                setHoveredState(null);
-                                            }
-                                        }}
                                     >
                                         <defs>
                                             <filter id="state-shadow" x="-50%" y="-50%" width="200%" height="200%">
@@ -1454,21 +1540,29 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                         </defs>
                                         <Geographies geography={geoUrl}>
                                             {({ geographies, path }) => {
-                                                const activeGeo = geographies.find(geo => {
-                                                    const museum = artMuseums.find(m => m.fips_code === geo.id);
-                                                    return museum && museum.state === expandedState;
-                                                });
-                                                const otherGeos = geographies.filter(geo => geo !== activeGeo);
+                                                const activeGeo = activeExpandedView
+                                                    ? geographies.find(geo => {
+                                                        const museum = artMuseums.find(m => m.fips_code === geo.id);
+                                                        return museum && museum.state === activeExpandedView.stateCode;
+                                                    })
+                                                    : undefined;
 
                                                 return (
                                                     <>
-                                                        {/* Background layer: all non-active states */}
-                                                        {otherGeos.map(geo => {
+                                                        {/* Background layer: all states */}
+                                                        {geographies.map(geo => {
                                                             const hasMuseum = artMuseums.some(m => m.fips_code === geo.id);
                                                             const museum = artMuseums.find(m => m.fips_code === geo.id);
                                                             const stateCode = museum?.state;
-                                                            const showWhiteBase = !expandedState && stateCode &&
-                                                                (hoveredState === stateCode || liftedStates.has(stateCode));
+                                                            const isForegroundState = Boolean(
+                                                                stateCode && activeExpandedView?.stateCode === stateCode
+                                                            );
+                                                            const showWhiteBase = Boolean(
+                                                                stateCode && (
+                                                                    isForegroundState ||
+                                                                    (!expandedState && (hoveredState === stateCode || liftedStates.has(stateCode)))
+                                                                )
+                                                            );
                                                             return (
                                                                 <Geography
                                                                     key={geo.rsmKey}
@@ -1478,7 +1572,7 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                     strokeWidth={0.5}
                                                                     data-state-code={stateCode || ''}
                                                                     onMouseEnter={() => {
-                                                                        if (hasMuseum && !expandedState && stateCode) {
+                                                                        if (hasMuseum && !expandedState && stateCode && !isForegroundState) {
                                                                             setHoveredState(stateCode);
                                                                         }
                                                                     }}
@@ -1490,21 +1584,28 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                     onClick={(e) => {
                                                                         if (hasMuseum && !expandedState && stateCode) {
                                                                             e.stopPropagation();
+                                                                            const [pathX, pathY] = path.centroid(geo);
+                                                                            const fallbackCentroid = projection(geoCentroid(geo));
+                                                                            const centroidPos = Number.isFinite(pathX) && Number.isFinite(pathY)
+                                                                                ? { x: pathX, y: pathY }
+                                                                                : fallbackCentroid
+                                                                                    ? { x: fallbackCentroid[0], y: fallbackCentroid[1] }
+                                                                                    : null;
+
+                                                                            if (!centroidPos) return;
+
+                                                                            let clickPos = centroidPos;
                                                                             const svg = e.currentTarget.ownerSVGElement;
-                                                                            if (svg) {
+                                                                            const ctm = svg?.getScreenCTM();
+                                                                            if (svg && ctm) {
                                                                                 const pt = svg.createSVGPoint();
                                                                                 pt.x = e.clientX;
                                                                                 pt.y = e.clientY;
-                                                                                const svgP = pt.matrixTransform(svg.getScreenCTM()!.inverse());
-                                                                                setClickPosition({ x: svgP.x, y: svgP.y });
+                                                                                const svgP = pt.matrixTransform(ctm.inverse());
+                                                                                clickPos = { x: svgP.x, y: svgP.y };
                                                                             }
-                                                                            setExpandedState(stateCode);
 
-                                                                            const centroid = geoCentroid(geo);
-                                                                            const projCentroid = projection(centroid);
-                                                                            if (projCentroid) {
-                                                                                setExpandedCentroid({ x: projCentroid[0], y: projCentroid[1] });
-                                                                            }
+                                                                            startArtMapExpand(stateCode, clickPos, centroidPos);
                                                                         }
                                                                     }}
                                                                     style={{
@@ -1528,12 +1629,14 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                 if (!museum) return null;
 
                                                                 const [x, y] = path.centroid(geo);
-                                                                const isHovered = !expandedState && hoveredState === museum.state;
+                                                                const isForegroundState = activeExpandedView?.stateCode === museum.state;
+                                                                const isHovered = !expandedState && !isForegroundState && hoveredState === museum.state;
                                                                 return (
                                                                     <g
                                                                         key={geo.rsmKey}
                                                                         className="art-map-state-lift"
                                                                         data-hovered={isHovered}
+                                                                        visibility={isForegroundState ? 'hidden' : undefined}
                                                                         onTransitionStart={event => {
                                                                             if (event.target !== event.currentTarget || event.propertyName !== 'transform' || !isHovered) return;
                                                                             setLiftedStates(current => current.has(museum.state) ? current : new Set([...current, museum.state]));
@@ -1566,30 +1669,58 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                             })}
                                                         </g>
 
-                                                        {/* Foreground layer: expanded state and museum pins */}
-                                                        {activeGeo && (() => {
-                                                            const museum = artMuseums.find(m => m.fips_code === activeGeo.id);
-                                                            const stateCode = museum?.state;
+                                                        {/* Foreground layer: expanded/collapsing state and museum pins */}
+                                                        {activeGeo && activeExpandedView && (() => {
+                                                            const stateCode = activeExpandedView.stateCode;
                                                             const stateMuseums = artMuseums.filter(m => m.state === stateCode);
-                                                            const centroid = expandedCentroid ?? (() => {
-                                                                const projected = projection(geoCentroid(activeGeo));
-                                                                return projected && { x: projected[0], y: projected[1] };
-                                                            })();
-                                                            const transform = clickPosition && centroid
-                                                                ? `translate(${clickPosition.x}px, ${clickPosition.y}px) scale(2) translate(${-centroid.x}px, ${-centroid.y}px)`
-                                                                : undefined;
+                                                            const { clickPosition: activeClickPos, centroid } = activeExpandedView;
+                                                            const isCollapsing = expandedPhase === 'collapsing';
+                                                            const transform = expandedPhase === 'expanded'
+                                                                ? `translate(${activeClickPos.x}px, ${activeClickPos.y}px) scale(${ART_MAP_EXPANDED_SCALE}) translate(${-centroid.x}px, ${-centroid.y}px)`
+                                                                : expandedPhase === 'entering'
+                                                                    ? `translate(${centroid.x}px, ${centroid.y + ART_MAP_HOVER_LIFT_Y}px) scale(${ART_MAP_HOVER_SCALE}) translate(${-centroid.x}px, ${-centroid.y}px)`
+                                                                    : `translate(${centroid.x}px, ${centroid.y}px) scale(1) translate(${-centroid.x}px, ${-centroid.y}px)`;
+                                                            const pinScale = 1 / ART_MAP_EXPANDED_SCALE;
+                                                            const pinOffsetStep = 24 / ART_MAP_EXPANDED_SCALE;
 
                                                             return (
-                                                                <g style={{ transform, transition: "transform 0.5s ease-out" }}>
+                                                                <g
+                                                                    key={activeGeo.rsmKey + "-expanded"}
+                                                                    className="art-map-state-expanded"
+                                                                    data-phase={expandedPhase}
+                                                                    style={{
+                                                                        transform,
+                                                                        pointerEvents: isCollapsing ? 'none' : 'auto'
+                                                                    }}
+                                                                    onTransitionEnd={event => {
+                                                                        if (
+                                                                            event.target !== event.currentTarget ||
+                                                                            event.propertyName !== 'transform' ||
+                                                                            expandedPhase !== 'collapsing'
+                                                                        ) {
+                                                                            return;
+                                                                        }
+                                                                        finishArtMapCollapse();
+                                                                    }}
+                                                                >
+                                                                    <path
+                                                                        d={activeGeo.svgPath}
+                                                                        fill="#FFA300"
+                                                                        filter="url(#state-shadow)"
+                                                                        className="art-map-state-expanded-shadow"
+                                                                        pointerEvents="none"
+                                                                    />
                                                                     <Geography
                                                                         key={activeGeo.rsmKey + "-active"}
                                                                         geography={activeGeo}
-                                                                        fill="#FFA300"
+                                                                        className="art-map-state-expanded-shape"
                                                                         stroke="#CBD5E1"
-                                                                        strokeWidth={0.25}
-                                                                        data-state-code={stateCode || ""}
-                                                                        onClick={e => e.stopPropagation()}
-                                                                        filter="url(#state-shadow)"
+                                                                        data-state-code={stateCode}
+                                                                        onClick={e => {
+                                                                            if (!isCollapsing) {
+                                                                                e.stopPropagation();
+                                                                            }
+                                                                        }}
                                                                         style={{
                                                                             default: { outline: "none", cursor: "default" },
                                                                             hover: { outline: "none", cursor: "default" },
@@ -1597,84 +1728,91 @@ export const Interests: React.FC<{ isAuthorized: boolean }> = ({ isAuthorized })
                                                                         }}
                                                                     />
 
-                                                                    {/* Museum Pins - only show when expanded */}
-                                                                    {(() => {
-                                                                        // Offset pins for museums that share city coordinates.
-                                                                        const groupedMuseums = stateMuseums.reduce<Record<string, ArtMuseum[]>>((acc, museum: ArtMuseum) => {
-                                                                            if (!museum.coordinates) return acc;
-                                                                            const key = `${museum.coordinates[0]},${museum.coordinates[1]}`;
-                                                                            if (!acc[key]) {
-                                                                                acc[key] = [];
-                                                                            }
-                                                                            if (!acc[key].some(entry => entry.museum_code === museum.museum_code)) {
-                                                                                acc[key].push(museum);
-                                                                            }
-                                                                            return acc;
-                                                                        }, {});
+                                                                    {/* Museum Pins - fade in when expanded and fade out when collapsing */}
+                                                                    <g className="art-map-state-pins">
+                                                                        {(() => {
+                                                                            // Offset pins for museums that share city coordinates.
+                                                                            const groupedMuseums = stateMuseums.reduce<Record<string, ArtMuseum[]>>((acc, museum: ArtMuseum) => {
+                                                                                if (!museum.coordinates) return acc;
+                                                                                const key = `${museum.coordinates[0]},${museum.coordinates[1]}`;
+                                                                                if (!acc[key]) {
+                                                                                    acc[key] = [];
+                                                                                }
+                                                                                if (!acc[key].some(entry => entry.museum_code === museum.museum_code)) {
+                                                                                    acc[key].push(museum);
+                                                                                }
+                                                                                return acc;
+                                                                            }, {});
 
-                                                                        return Object.entries(groupedMuseums).flatMap(([coordKey, museums]) =>
-                                                                            museums.map((museum, index) => {
-                                                                                const pinId = `${coordKey}-${museum.museum_code}`;
-                                                                                const offset = (index - (museums.length - 1) / 2) * 12;
+                                                                            return Object.entries<ArtMuseum[]>(groupedMuseums).flatMap(([coordKey, museums]) =>
+                                                                                museums.map((museum, index) => {
+                                                                                    const pinId = `${coordKey}-${museum.museum_code}`;
+                                                                                    const offset = (index - (museums.length - 1) / 2) * pinOffsetStep;
 
-                                                                                return (
-                                                                                    <Marker key={museum._id || pinId} coordinates={museum.coordinates as [number, number]}>
-                                                                                        <g
-                                                                                            transform={`translate(${offset}, 0) scale(0.5) translate(-12, -24)`}
-                                                                                            onMouseEnter={() => setHoveredPin(pinId)}
-                                                                                            onMouseLeave={() => setHoveredPin(null)}
-                                                                                            onClick={() => handleMuseumClick(museum)}
-                                                                                            role="button"
-                                                                                            tabIndex={0}
-                                                                                            aria-label={museum.museum_name}
-                                                                                            onKeyDown={event => {
-                                                                                                if (event.key === "Enter" || event.key === " ") {
-                                                                                                    event.preventDefault();
-                                                                                                    handleMuseumClick(museum);
-                                                                                                }
-                                                                                            }}
-                                                                                            style={{ cursor: 'pointer' }}
-                                                                                        >
-                                                                                            <path
-                                                                                                d="M12 0C7.31 0 3.5 3.81 3.5 8.5c0 6.12 8.5 15.5 8.5 15.5s8.5-9.38 8.5-15.5C20.5 3.81 16.69 0 12 0zm0 11.75c-1.79 0-3.25-1.46-3.25-3.25S10.21 5.25 12 5.25s3.25 1.46 3.25 3.25-1.46 3.25-3.25 3.25z"
-                                                                                                fill="#DC2626"
-                                                                                                stroke="#FFFFFF"
-                                                                                                strokeWidth="1"
-                                                                                                style={{ pointerEvents: 'auto' }}
-                                                                                            />
-                                                                                        </g>
-                                                                                        {hoveredPin === pinId && (
-                                                                                            <g transform={`translate(${offset}, -35)`} pointerEvents="none">
-                                                                                                <text
-                                                                                                    textAnchor="middle"
-                                                                                                    y={-10}
-                                                                                                    style={{
-                                                                                                        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-                                                                                                        fill: '#000',
-                                                                                                        fontWeight: '600',
-                                                                                                        fontSize: '11px'
-                                                                                                    }}
-                                                                                                >
-                                                                                                    {museum.museum_name}
-                                                                                                </text>
-                                                                                                <text
-                                                                                                    textAnchor="middle"
-                                                                                                    y={0}
-                                                                                                    style={{
-                                                                                                        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-                                                                                                        fill: '#64748b',
-                                                                                                        fontSize: '10px'
-                                                                                                    }}
-                                                                                                >
-                                                                                                    {museum.city_name || museum.city}
-                                                                                                </text>
+                                                                                    return (
+                                                                                        <Marker key={museum._id || pinId} coordinates={museum.coordinates as [number, number]}>
+                                                                                            <g
+                                                                                                transform={`translate(${offset}, 0) scale(${pinScale}) translate(-12, -24)`}
+                                                                                                onMouseEnter={() => {
+                                                                                                    if (!isCollapsing) setHoveredPin(pinId);
+                                                                                                }}
+                                                                                                onMouseLeave={() => setHoveredPin(null)}
+                                                                                                onClick={(e) => {
+                                                                                                    e.stopPropagation();
+                                                                                                    if (!isCollapsing) handleMuseumClick(museum);
+                                                                                                }}
+                                                                                                role="button"
+                                                                                                tabIndex={isCollapsing ? -1 : 0}
+                                                                                                aria-label={museum.museum_name}
+                                                                                                onKeyDown={event => {
+                                                                                                    if (!isCollapsing && (event.key === "Enter" || event.key === " ")) {
+                                                                                                        event.preventDefault();
+                                                                                                        handleMuseumClick(museum);
+                                                                                                    }
+                                                                                                }}
+                                                                                                style={{ cursor: isCollapsing ? 'default' : 'pointer' }}
+                                                                                            >
+                                                                                                <path
+                                                                                                    d="M12 0C7.31 0 3.5 3.81 3.5 8.5c0 6.12 8.5 15.5 8.5 15.5s8.5-9.38 8.5-15.5C20.5 3.81 16.69 0 12 0zm0 11.75c-1.79 0-3.25-1.46-3.25-3.25S10.21 5.25 12 5.25s3.25 1.46 3.25 3.25-1.46 3.25-3.25 3.25z"
+                                                                                                    fill="#DC2626"
+                                                                                                    stroke="#FFFFFF"
+                                                                                                    strokeWidth="1"
+                                                                                                    style={{ pointerEvents: 'auto' }}
+                                                                                                />
                                                                                             </g>
-                                                                                        )}
-                                                                                    </Marker>
-                                                                                );
-                                                                            })
-                                                                        );
-                                                                    })()}
+                                                                                            {hoveredPin === pinId && !isCollapsing && (
+                                                                                                <g transform={`translate(${offset}, -35)`} pointerEvents="none">
+                                                                                                    <text
+                                                                                                        textAnchor="middle"
+                                                                                                        y={-10}
+                                                                                                        style={{
+                                                                                                            fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                                                                                            fill: '#000',
+                                                                                                            fontWeight: '600',
+                                                                                                            fontSize: '11px'
+                                                                                                        }}
+                                                                                                    >
+                                                                                                        {museum.museum_name}
+                                                                                                    </text>
+                                                                                                    <text
+                                                                                                        textAnchor="middle"
+                                                                                                        y={0}
+                                                                                                        style={{
+                                                                                                            fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                                                                                            fill: '#64748b',
+                                                                                                            fontSize: '10px'
+                                                                                                        }}
+                                                                                                    >
+                                                                                                        {museum.city_name || museum.city}
+                                                                                                    </text>
+                                                                                                </g>
+                                                                                            )}
+                                                                                        </Marker>
+                                                                                    );
+                                                                                })
+                                                                            );
+                                                                        })()}
+                                                                    </g>
                                                                 </g>
                                                             );
                                                         })()}
