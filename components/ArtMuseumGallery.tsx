@@ -1,10 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { ArtMuseum, Artwork, fetchMuseumArtworks } from '../utils/artGallery';
 
-const batchSize = 20;
-const eagerCount = 4;
+const INITIAL_BATCH_SIZE = 16;
+const LOAD_MORE_BATCH_SIZE = 16;
+const MAX_CONCURRENT_LOADS = 6;
+const COLUMN_COUNT = 4;
 const refreshReuseMs = 3_000;
+const EMPTY_IMAGE_DATA_URL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 type GalleryList = { status: 'loading' | 'error' } | { status: 'ready'; artworks: Artwork[] };
 
 function GalleryDialog({ labelId, onClose, children }: {
@@ -16,8 +19,10 @@ function GalleryDialog({ labelId, onClose, children }: {
     useEffect(() => {
         const dialog = dialogRef.current;
         if (!dialog) return;
-        dialog.showModal();
-        dialog.querySelector<HTMLButtonElement>('[data-dialog-close]')?.focus();
+        if (!dialog.open) {
+            dialog.showModal();
+        }
+        dialog.focus({ preventScroll: true });
         return () => {
             if (dialog.open) dialog.close();
         };
@@ -30,8 +35,9 @@ function GalleryDialog({ labelId, onClose, children }: {
     return (
         <dialog
             ref={dialogRef}
+            tabIndex={-1}
             aria-labelledby={labelId}
-            className="art-gallery-dialog fixed inset-0 m-0 h-full max-h-none w-full max-w-none bg-transparent p-4"
+            className="art-gallery-dialog fixed inset-0 m-0 h-full max-h-none w-full max-w-none bg-transparent p-4 outline-none focus:outline-none focus-visible:outline-none"
             onClick={event => { if (event.target === event.currentTarget) close(); }}
             onCancel={event => { event.preventDefault(); close(); }}
         >
@@ -43,83 +49,119 @@ function GalleryDialog({ labelId, onClose, children }: {
 const ArtworkImage: React.FC<{
     artwork: Artwork;
     label: string;
-    eager: boolean;
+    shouldLoad: boolean;
     preview?: boolean;
     open?: () => void;
     refresh: (artwork: Artwork) => Promise<Artwork | null>;
-}> = ({ artwork, label, eager, preview, open, refresh }) => {
-    const [image, setImage] = useState(() => ({
+    onSettled?: (id: string) => void;
+}> = ({ artwork, label, shouldLoad, preview, open, refresh, onSettled }) => {
+    const [image, setImage] = useState<{
+        source: Artwork;
+        status: 'loading' | 'loaded' | 'recovering' | 'error';
+        attempt: number;
+    }>(() => ({
         source: artwork,
         status: artwork.url ? 'loading' : 'error',
         attempt: 0
     }));
-    const [nearViewport, setNearViewport] = useState(eager);
-    const slotRef = useRef<HTMLDivElement>(null);
+    const imgRef = useRef<HTMLImageElement>(null);
     const repeated = useRef(false);
     const refreshed = useRef(false);
     const retryTimer = useRef<number | undefined>(undefined);
     const requestId = useRef(0);
+    const cancelTokenRef = useRef(0);
+    const cancelledRef = useRef(false);
+    const unmountedRef = useRef(false);
+    const onSettledRef = useRef(onSettled);
+    onSettledRef.current = onSettled;
 
-    useEffect(() => () => {
-        window.clearTimeout(retryTimer.current);
-        requestId.current++;
+    useEffect(() => {
+        unmountedRef.current = false;
+        return () => {
+            unmountedRef.current = true;
+            window.clearTimeout(retryTimer.current);
+            requestId.current++;
+        };
     }, []);
 
     useEffect(() => {
-        if (nearViewport) return;
-        if (!window.IntersectionObserver) {
-            setNearViewport(true);
-            return;
+        if (image.status === 'loaded' || image.status === 'error') {
+            onSettledRef.current?.(artwork.id);
         }
-        const slot = slotRef.current;
-        if (!slot) return;
-        const observer = new IntersectionObserver(entries => {
-            if (entries.some(entry => entry.isIntersecting)) {
-                setNearViewport(true);
-                observer.disconnect();
-            }
-        });
-        observer.observe(slot);
-        return () => observer.disconnect();
-    }, [nearViewport]);
+    }, [image.status, artwork.id]);
 
-    const reload = async (renew: boolean) => {
+    const showImage = shouldLoad && Boolean(image.source.url) && (image.status === 'loaded' || image.status === 'loading');
+    const activeSrc = showImage ? image.source.url : null;
+
+    useLayoutEffect(() => {
+        const img = imgRef.current;
+        if (!img || !activeSrc) return;
+        cancelTokenRef.current++;
+        cancelledRef.current = false;
+
+        if (img.complete && img.naturalWidth > 0) {
+            setImage(prev => (prev.status === 'loaded' ? prev : { ...prev, status: 'loaded' }));
+        }
+
+        return () => {
+            const cleanupToken = ++cancelTokenRef.current;
+            cancelledRef.current = true;
+            queueMicrotask(() => {
+                // Skip cancellation if React StrictMode synchronously remounted this effect.
+                if (cancelTokenRef.current !== cleanupToken) return;
+                if (!img.complete) {
+                    img.src = EMPTY_IMAGE_DATA_URL;
+                    img.removeAttribute('src');
+                }
+            });
+        };
+    }, [activeSrc, image.attempt]);
+
+    const reload = async (renew: boolean, currentSource: Artwork) => {
         const attemptId = ++requestId.current;
-        setImage({ ...image, status: 'recovering' });
-        const source = renew ? await refresh(image.source) : image.source;
-        if (requestId.current !== attemptId) return;
+        setImage(prev => ({ ...prev, status: 'recovering' }));
+        const source = renew ? await refresh(currentSource) : currentSource;
+        if (unmountedRef.current || requestId.current !== attemptId) return;
 
-        setImage({
-            source: source ?? image.source,
+        setImage(prev => ({
+            source: source ?? prev.source,
             status: source?.url ? 'loading' : 'error',
-            attempt: image.attempt + 1
-        });
+            attempt: prev.attempt + 1
+        }));
+    };
+
+    const handleLoad = () => {
+        if (unmountedRef.current || cancelledRef.current) return;
+        setImage(prev => (prev.status === 'loaded' ? prev : { ...prev, status: 'loaded' }));
     };
 
     const handleError = () => {
-        const aboutToExpire = image.source.expiresAt !== null && image.source.expiresAt - Date.now() < 30_000;
+        if (unmountedRef.current || cancelledRef.current) return;
+        const currentSource = image.source;
+        const aboutToExpire = currentSource.expiresAt !== null && currentSource.expiresAt - Date.now() < 30_000;
         if (!aboutToExpire && !repeated.current && !refreshed.current) {
             repeated.current = true;
-            setImage({ ...image, status: 'recovering' });
-            retryTimer.current = window.setTimeout(() => { void reload(false); }, 400);
+            setImage(prev => ({ ...prev, status: 'recovering' }));
+            retryTimer.current = window.setTimeout(() => { void reload(false, currentSource); }, 400);
         } else if (!refreshed.current) {
             refreshed.current = true;
-            void reload(true);
+            void reload(true, currentSource);
         } else {
-            setImage({ ...image, status: 'error' });
+            setImage(prev => ({ ...prev, status: 'error' }));
         }
     };
 
     const loaded = image.status === 'loaded';
-    const imageElement = nearViewport && image.source.url && (loaded || image.status === 'loading') && (
+    const imageElement = activeSrc && (
         <img
+            ref={imgRef}
             key={image.attempt}
-            src={image.source.url}
+            src={activeSrc}
             alt={label}
-            loading={eager ? 'eager' : 'lazy'}
+            loading="eager"
             decoding="async"
-            fetchPriority={eager ? 'high' : 'low'}
-            onLoad={() => setImage({ ...image, status: 'loaded' })}
+            {...(preview ? { fetchPriority: 'high' as const } : {})}
+            onLoad={handleLoad}
             onError={handleError}
             className={preview
                 ? 'h-full w-full object-contain'
@@ -129,17 +171,22 @@ const ArtworkImage: React.FC<{
 
     if (preview) {
         return (
-            <div ref={slotRef} className="art-preview-image relative h-[75vh] w-[80vw] overflow-hidden rounded-xl">
+            <div className="art-preview-image relative h-[75vh] w-[80vw] overflow-hidden rounded-xl">
                 {imageElement}
 
                 {image.status === 'error' && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-2 text-center text-sm text-white">
                         <span role="status">{label} could not load.</span>
-                        <button type="button" className="rounded-md bg-white px-3 py-1.5 font-medium text-slate-900 shadow-sm"
-                            aria-label={`Retry ${label}`} onClick={() => {
+                        <button
+                            type="button"
+                            className="rounded-md bg-white px-3 py-1.5 font-medium text-slate-900 shadow-sm outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                            aria-label={`Retry ${label}`}
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={() => {
                                 refreshed.current = true;
-                                void reload(true);
-                            }}>
+                                void reload(true, image.source);
+                            }}
+                        >
                             Retry
                         </button>
                     </div>
@@ -150,14 +197,16 @@ const ArtworkImage: React.FC<{
 
     return (
         <div
-            ref={slotRef}
-            className="rounded-xl overflow-hidden shadow-md hover:shadow-xl transition-all duration-300"
+            className={loaded
+                ? 'rounded-xl overflow-hidden shadow-md hover:shadow-xl transition-all duration-300'
+                : 'rounded-xl overflow-hidden'}
         >
             {open && image.status !== 'error' ? (
                 <button
                     type="button"
-                    className="block w-full cursor-pointer border-0 bg-transparent p-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-500"
+                    className="block w-full cursor-pointer border-0 bg-transparent p-0 text-left outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-500"
                     aria-label={`View ${label}`}
+                    onMouseDown={event => event.preventDefault()}
                     onClick={open}
                 >
                     {imageElement}
@@ -167,11 +216,16 @@ const ArtworkImage: React.FC<{
             {image.status === 'error' && (
                 <div className="flex flex-col items-center justify-center gap-2 p-4 text-center text-sm text-slate-700">
                     <span role="status">{label} could not load.</span>
-                    <button type="button" className="rounded-md bg-white px-3 py-1.5 font-medium text-slate-900 shadow-sm"
-                        aria-label={`Retry ${label}`} onClick={() => {
+                    <button
+                        type="button"
+                        className="rounded-md bg-white px-3 py-1.5 font-medium text-slate-900 shadow-sm outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                        aria-label={`Retry ${label}`}
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => {
                             refreshed.current = true;
-                            void reload(true);
-                        }}>
+                            void reload(true, image.source);
+                        }}
+                    >
                         Retry
                     </button>
                 </div>
@@ -183,24 +237,73 @@ const ArtworkImage: React.FC<{
 export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void }> = ({ museum, onClose }) => {
     const [list, setList] = useState<GalleryList>({ status: 'loading' });
     const [listAttempt, setListAttempt] = useState(0);
-    const [visibleCount, setVisibleCount] = useState(batchSize);
+    const [visibleCount, setVisibleCount] = useState(INITIAL_BATCH_SIZE);
+    const [settledIds, setSettledIds] = useState<Set<string>>(() => new Set());
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
-    const moreRef = useRef<HTMLButtonElement>(null);
+    const moreRef = useRef<HTMLDivElement>(null);
     const refreshRequest = useRef<Promise<Map<string, Artwork> | null> | null>(null);
     const refreshController = useRef<AbortController | null>(null);
     const refreshedArtworks = useRef<Map<string, Artwork>>(new Map());
     const refreshedAt = useRef(0);
     const artworks = list.status === 'ready' ? list.artworks : [];
+    const visibleArtworks = useMemo(() => artworks.slice(0, visibleCount), [artworks, visibleCount]);
     const hasMore = visibleCount < artworks.length;
     const selectedIndex = artworks.findIndex(artwork => artwork.id === selectedId);
     const selectedArtwork = artworks[selectedIndex];
 
+    const markSettled = useCallback((id: string) => {
+        setSettledIds(prev => {
+            if (prev.has(id)) return prev;
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+        });
+    }, []);
+
+    const { visibleSettledCount, activeLoadIds } = useMemo(() => {
+        let settledCount = 0;
+        const active = new Set<string>();
+        for (const artwork of visibleArtworks) {
+            if (settledIds.has(artwork.id)) {
+                settledCount++;
+                continue;
+            }
+            if (active.size < MAX_CONCURRENT_LOADS) {
+                active.add(artwork.id);
+            }
+        }
+        return { visibleSettledCount: settledCount, activeLoadIds: active };
+    }, [visibleArtworks, settledIds]);
+
+    const allVisibleSettled = visibleArtworks.length > 0 && visibleSettledCount >= visibleArtworks.length;
+
+    const columns = useMemo(() => {
+        const buckets: Array<Array<{ artwork: Artwork; index: number }>> = Array.from(
+            { length: COLUMN_COUNT },
+            () => []
+        );
+        visibleArtworks.forEach((artwork, index) => {
+            buckets[index % COLUMN_COUNT].push({ artwork, index });
+        });
+        return buckets;
+    }, [visibleArtworks]);
+
     useEffect(() => {
         const controller = new AbortController();
         let disposed = false;
+        setList({ status: 'loading' });
+        setVisibleCount(INITIAL_BATCH_SIZE);
+        setSettledIds(new Set());
+        setSelectedId(null);
+        refreshController.current?.abort();
+        refreshController.current = null;
+        refreshRequest.current = null;
+        refreshedArtworks.current.clear();
+        refreshedAt.current = 0;
+
         fetchMuseumArtworks(museum.museum_code, controller)
-            .then(artworks => { if (!disposed) setList({ status: 'ready', artworks }); })
+            .then(items => { if (!disposed) setList({ status: 'ready', artworks: items }); })
             .catch(() => { if (!disposed) setList({ status: 'error' }); });
         return () => {
             disposed = true;
@@ -211,18 +314,33 @@ export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void
     useEffect(() => () => refreshController.current?.abort(), []);
 
     useEffect(() => {
-        if (!hasMore || !moreRef.current || !scrollRef.current || !window.IntersectionObserver) return;
+        const container = scrollRef.current;
+        const sentinel = moreRef.current;
+        if (!hasMore || !sentinel || !container) return;
+
+        const pendingVisibleCount = visibleArtworks.length - visibleSettledCount;
+        const canExpand =
+            allVisibleSettled ||
+            (pendingVisibleCount <= MAX_CONCURRENT_LOADS &&
+                container.scrollHeight > container.clientHeight + 120);
+        if (!canExpand) return;
+
+        if (!window.IntersectionObserver) {
+            setVisibleCount(count => Math.min(artworks.length, count + LOAD_MORE_BATCH_SIZE));
+            return;
+        }
+
         const observer = new IntersectionObserver(entries => {
             if (entries.some(entry => entry.isIntersecting)) {
                 observer.disconnect();
-                setVisibleCount(count => count + batchSize);
+                setVisibleCount(count => Math.min(artworks.length, count + LOAD_MORE_BATCH_SIZE));
             }
-        }, { root: scrollRef.current, rootMargin: '160px 0px' });
-        observer.observe(moreRef.current);
+        }, { root: container, rootMargin: '240px 0px' });
+        observer.observe(sentinel);
         return () => observer.disconnect();
-    }, [hasMore, visibleCount]);
+    }, [hasMore, allVisibleSettled, visibleSettledCount, visibleArtworks.length, visibleCount, artworks.length]);
 
-    const refreshArtwork = async (artwork: Artwork) => {
+    const refreshArtwork = useCallback(async (artwork: Artwork) => {
         const cached = refreshedArtworks.current.get(artwork.id);
         if (cached?.url && cached.url !== artwork.url &&
             (cached.expiresAt === null || cached.expiresAt - Date.now() > 30_000)) {
@@ -250,7 +368,7 @@ export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void
                 });
         }
         return (await refreshRequest.current)?.get(artwork.id) ?? null;
-    };
+    }, [museum.museum_code]);
 
     const latestArtwork = (artwork: Artwork) => {
         const refreshed = refreshedArtworks.current.get(artwork.id);
@@ -262,8 +380,14 @@ export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void
             <GalleryDialog labelId="museum-gallery-title" onClose={onClose}>
                 {close => (
                     <div className={`relative h-[80vh] w-full max-w-5xl overflow-hidden rounded-3xl bg-white shadow-2xl ${selectedArtwork ? 'blur-lg' : ''}`}>
-                        <button type="button" data-dialog-close aria-label="Close gallery" onClick={close}
-                            className="absolute top-4 right-4 z-10 rounded-full bg-white p-2 text-slate-700 shadow-lg">
+                        <button
+                            type="button"
+                            data-dialog-close
+                            aria-label="Close gallery"
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={close}
+                            className="absolute top-4 right-4 z-10 rounded-full bg-white p-2 text-slate-700 shadow-lg outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                        >
                             <X size={24} />
                         </button>
                         <div ref={scrollRef} className="h-full overflow-y-auto scrollbar-hide p-6 pt-16">
@@ -272,43 +396,53 @@ export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void
                             {list.status === 'error' && (
                                 <div className="py-8 text-slate-700">
                                     <p role="alert">Could not load artworks.</p>
-                                    <button type="button" className="mt-3 rounded-md bg-slate-100 px-3 py-2 font-medium"
+                                    <button
+                                        type="button"
+                                        className="mt-3 rounded-md bg-slate-100 px-3 py-2 font-medium outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                                        onMouseDown={event => event.preventDefault()}
                                         onClick={() => {
                                             setList({ status: 'loading' });
                                             setListAttempt(attempt => attempt + 1);
-                                        }}>
+                                        }}
+                                    >
                                         Retry artwork list
                                     </button>
                                 </div>
                             )}
                             {list.status === 'ready' && artworks.length === 0 && <p role="status">No artworks available.</p>}
                             {artworks.length > 0 && (
-                                <div className="columns-4 gap-1">
-                                    {artworks.slice(0, visibleCount).map((artwork, index) => {
-                                        const randomScale = 0.6 + (Math.sin(index * 12345) * 0.5 + 0.5) * 0.4;
-                                        const randomOffsetX = (Math.sin(index * 7890) * 0.5 + 0.5) * 30 - 15;
-                                        return (
-                                            <div key={artwork.id} className="break-inside-avoid mb-1">
-                                                <div
-                                                    style={{
-                                                        transform: `translateX(${randomOffsetX}px) scale(${randomScale})`,
-                                                        transformOrigin: 'center'
-                                                    }}
-                                                >
-                                                    <ArtworkImage artwork={latestArtwork(artwork)} label={`Artwork ${index + 1}`}
-                                                        eager={index < eagerCount} open={() => setSelectedId(artwork.id)} refresh={refreshArtwork} />
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
+                                <div className="grid grid-cols-4 items-start gap-1">
+                                    {columns.map((column, columnIndex) => (
+                                        <div key={columnIndex} className="flex flex-col gap-1">
+                                            {column.map(({ artwork, index }) => {
+                                                const randomScale = 0.6 + (Math.sin(index * 12345) * 0.5 + 0.5) * 0.4;
+                                                const randomOffsetX = (Math.sin(index * 7890) * 0.5 + 0.5) * 30 - 15;
+                                                const shouldLoad = settledIds.has(artwork.id) || activeLoadIds.has(artwork.id);
+                                                return (
+                                                    <div key={artwork.id}>
+                                                        <div
+                                                            style={{
+                                                                transform: `translateX(${randomOffsetX}px) scale(${randomScale})`,
+                                                                transformOrigin: 'center'
+                                                            }}
+                                                        >
+                                                            <ArtworkImage
+                                                                artwork={latestArtwork(artwork)}
+                                                                label={`Artwork ${index + 1}`}
+                                                                shouldLoad={shouldLoad}
+                                                                open={() => setSelectedId(artwork.id)}
+                                                                refresh={refreshArtwork}
+                                                                onSettled={markSettled}
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    ))}
                                 </div>
                             )}
-                            {hasMore && (
-                                <button ref={moreRef} type="button" className="mt-4 rounded-md bg-slate-100 px-3 py-2 font-medium"
-                                    onClick={() => setVisibleCount(count => count + batchSize)}>
-                                    Load more artworks
-                                </button>
-                            )}
+                            {hasMore && <div ref={moreRef} aria-hidden="true" className="h-px w-full" />}
                         </div>
                     </div>
                 )}
@@ -319,20 +453,42 @@ export const ArtMuseumGallery: React.FC<{ museum: ArtMuseum; onClose: () => void
                     {close => (
                         <>
                             <h2 id="artwork-preview-title" className="sr-only">{`Artwork ${selectedIndex + 1}`}</h2>
-                            <button type="button" data-dialog-close aria-label="Close preview" onClick={close}
-                                className="fixed top-8 right-8 z-30 rounded-full bg-black/50 p-3 text-white shadow-lg">
+                            <button
+                                type="button"
+                                data-dialog-close
+                                aria-label="Close preview"
+                                onMouseDown={event => event.preventDefault()}
+                                onClick={close}
+                                className="fixed top-8 right-8 z-30 rounded-full bg-black/50 p-3 text-white shadow-lg outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                            >
                                 <X size={28} />
                             </button>
-                            <button type="button" aria-label="Previous artwork" disabled={selectedIndex === 0}
+                            <button
+                                type="button"
+                                aria-label="Previous artwork"
+                                disabled={selectedIndex === 0}
                                 className="art-preview-navigation left-4 md:left-12"
-                                onClick={() => setSelectedId(artworks[selectedIndex - 1].id)}>
+                                onMouseDown={event => event.preventDefault()}
+                                onClick={() => setSelectedId(artworks[selectedIndex - 1].id)}
+                            >
                                 <ChevronLeft size={40} />
                             </button>
-                            <ArtworkImage key={selectedArtwork.id} artwork={latestArtwork(selectedArtwork)}
-                                label={`Artwork ${selectedIndex + 1}`} eager preview refresh={refreshArtwork} />
-                            <button type="button" aria-label="Next artwork" disabled={selectedIndex === artworks.length - 1}
+                            <ArtworkImage
+                                key={selectedArtwork.id}
+                                artwork={latestArtwork(selectedArtwork)}
+                                label={`Artwork ${selectedIndex + 1}`}
+                                shouldLoad
+                                preview
+                                refresh={refreshArtwork}
+                            />
+                            <button
+                                type="button"
+                                aria-label="Next artwork"
+                                disabled={selectedIndex === artworks.length - 1}
                                 className="art-preview-navigation right-4 md:right-12"
-                                onClick={() => setSelectedId(artworks[selectedIndex + 1].id)}>
+                                onMouseDown={event => event.preventDefault()}
+                                onClick={() => setSelectedId(artworks[selectedIndex + 1].id)}
+                            >
                                 <ChevronRight size={40} />
                             </button>
                         </>

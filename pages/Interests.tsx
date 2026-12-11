@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Plane, Dumbbell, BarChart3, ChevronLeft, ChevronRight, PersonStanding, Footprints, Bike, Palette, MapPin, X, UploadCloud, Save, Loader2, Pencil, Trash2 } from 'lucide-react';
 import { ComposableMap, Geographies, Geography, Marker, Annotation } from 'react-simple-maps';
@@ -260,6 +260,8 @@ function ArtMuseumMap() {
     const [focusedState, setFocusedState] = useState<string | null>(null);
     const [hoveredPin, setHoveredPin] = useState<string | null>(null);
     const [pinStack, setPinStack] = useState<string[]>([]);
+    const [stateStack, setStateStack] = useState<string[]>([]);
+    const [readyState, setReadyState] = useState<string | null>(null);
     const [selectedMuseum, setSelectedMuseum] = useState<ArtMuseum | null>(null);
     const [pinFocus, setPinFocus] = useState<{ state: string } | null>(null);
     const mapRef = useRef<HTMLDivElement>(null);
@@ -283,12 +285,33 @@ function ArtMuseumMap() {
 
     useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
 
+    useLayoutEffect(() => {
+        if (!activeState) return;
+        if (stateStack[stateStack.length - 1] !== activeState) {
+            setReadyState(null);
+            setStateStack(stack => [...stack.filter(state => state !== activeState), activeState]);
+            return;
+        }
+        if (readyState === activeState) return;
+        let innerFrame = 0;
+        const outerFrame = window.requestAnimationFrame(() => {
+            innerFrame = window.requestAnimationFrame(() => {
+                setReadyState(activeState);
+            });
+        });
+        return () => {
+            window.cancelAnimationFrame(outerFrame);
+            window.cancelAnimationFrame(innerFrame);
+        };
+    }, [activeState, stateStack, readyState]);
+
     useEffect(() => {
-        if (!pinFocus) return;
+        if (!pinFocus || readyState !== pinFocus.state) return;
         const map: HTMLDivElement | null = mapRef.current;
         const pins = map?.querySelectorAll<SVGGElement>('[data-museum-pin]');
         Array.from(pins ?? []).find(pin => pin.dataset.artState === pinFocus.state)?.focus();
-    }, [pinFocus]);
+        setPinFocus(null);
+    }, [pinFocus, readyState]);
 
     useEffect(() => {
         if (!focusedState || selectedMuseum) return;
@@ -337,7 +360,8 @@ function ArtMuseumMap() {
     if (load.status === 'error') return (
         <div className="rounded-2xl border border-slate-200 p-8 text-slate-700">
             <p role="alert">Could not load the museum map.</p>
-            <button type="button" className="mt-3 rounded-md bg-slate-100 px-3 py-2 font-medium"
+            <button type="button" className="mt-3 rounded-md bg-slate-100 px-3 py-2 font-medium outline-none focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                onMouseDown={event => event.preventDefault()}
                 onClick={() => {
                     setLoad({ status: 'loading' });
                     setAttempt(current => current + 1);
@@ -357,7 +381,10 @@ function ArtMuseumMap() {
         museumsByFips.set(museum.fips_code, museums);
     }
     if (museumsByFips.size === 0) return <p role="status" className="py-12 text-slate-600">No museums available on the map.</p>;
-    const activeFips = Array.from(museumsByFips).find(([, museums]) => museums[0].state === activeState)?.[0];
+    const getStateOrder = (fipsCode: string) => {
+        const state = museumsByFips.get(fipsCode)?.[0].state;
+        return state ? stateStack.indexOf(state) : -1;
+    };
 
     return (
         <>
@@ -391,6 +418,7 @@ function ArtMuseumMap() {
                                             role={state ? 'button' : undefined}
                                             aria-label={state ? `Show museums in ${geo.properties.name}` : undefined}
                                             aria-expanded={state ? activeState === state : undefined}
+                                            onMouseDown={event => event.preventDefault()}
                                             onFocus={event => {
                                                 if (state && event.currentTarget.matches(':focus-visible')) {
                                                     setHoveredState(null);
@@ -408,11 +436,11 @@ function ArtMuseumMap() {
                                         />
                                     );
                                 })}
-                                {[...geographies].sort((a, b) => Number(a.id === activeFips) - Number(b.id === activeFips)).map(geo => {
+                                {[...geographies].sort((a, b) => getStateOrder(a.id) - getStateOrder(b.id)).map(geo => {
                                     const museums = museumsByFips.get(geo.id);
                                     if (!museums) return null;
                                     const state = museums[0].state;
-                                    const active = activeState === state;
+                                    const active = activeState === state && stateStack[stateStack.length - 1] === state && readyState === state;
                                     const [x, y] = path.centroid(geo);
                                     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
                                     const locations = new Map<string, ArtMuseum[]>();

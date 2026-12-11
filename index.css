@@ -60,7 +60,7 @@
 }
 
 .art-map-state-base:focus-visible {
-  outline: 2px solid #1e40af;
+  outline: 2px solid #ea580c;
   outline-offset: 2px;
 }
 
@@ -97,6 +97,16 @@
   }
 }
 
+.art-gallery-dialog,
+.art-gallery-dialog:focus,
+.art-gallery-dialog:focus-visible {
+  outline: none;
+}
+
+.art-gallery-dialog:modal {
+  overscroll-behavior: contain;
+}
+
 .art-gallery-dialog[open] {
   display: flex;
   align-items: center;
@@ -106,6 +116,8 @@
 .art-gallery-dialog::backdrop {
   background: rgb(15 23 42 / 58%);
   backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .art-preview-navigation {
@@ -116,6 +128,16 @@
   border-radius: 50%;
   color: white;
   background: rgb(15 23 42 / 55%);
+  outline: none;
+}
+
+.art-preview-navigation:focus {
+  outline: none;
+}
+
+.art-preview-navigation:focus-visible {
+  outline: 2px solid rgb(255 255 255 / 85%);
+  outline-offset: 2px;
 }
 
 .art-preview-navigation:disabled {
