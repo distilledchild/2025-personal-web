@@ -13,73 +13,118 @@
   animation: fadeIn 0.3s ease-in-out;
 }
 
-.art-map-state-lift {
-  --lift-duration: 240ms;
-  --label-exit-duration: 240ms;
-  opacity: 0;
-  transform: translateY(0);
-  transition: transform var(--lift-duration) ease-out var(--label-exit-duration),
-    opacity var(--lift-duration) ease-out var(--label-exit-duration);
-}
-
-.art-map-state-lift[data-hovered="true"] {
-  opacity: 1;
-  transform: translateY(-8px);
-  transition-delay: 0ms;
-}
-
-.art-map-state-label {
-  fill: #0f172a;
-  font-weight: 500;
-  opacity: 0;
-  transition: opacity var(--label-exit-duration) ease-out;
-}
-
-.art-map-state-lift[data-hovered="true"] .art-map-state-label {
-  opacity: 1;
-  transition: opacity 140ms ease-out var(--lift-duration);
-}
-
 .art-map-state-expanded {
-  --expand-duration: 500ms;
-  will-change: transform;
+  --state-transition-duration: calc(500ms / 0.7);
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(1);
+  transition: transform var(--state-transition-duration) ease-out, visibility 0s var(--state-transition-duration);
 }
 
-.art-map-state-expanded-shape {
-  fill: #FFA300;
-  stroke-width: 0.4167;
-  transition: fill var(--expand-duration) ease-out,
-    stroke-width var(--expand-duration) ease-out;
+.art-map-state-expanded[data-active="true"] {
+  --state-transition-duration: calc(500ms / 0.8);
+  visibility: visible;
+  transform: scale(var(--art-map-scale));
+  transition-delay: 0s;
 }
 
-.art-map-state-expanded[data-phase="collapsing"] .art-map-state-expanded-shape {
+.art-map-state-shape {
   fill: #FFCC80;
   stroke-width: 0.5;
+  transition: fill var(--state-transition-duration) ease-out, stroke-width var(--state-transition-duration) ease-out;
 }
 
-.art-map-state-expanded-shadow {
-  opacity: 1;
-  transition: opacity var(--expand-duration) ease-out;
+.art-map-state-expanded[data-active="true"] .art-map-state-shape {
+  fill: #FFA300;
+  stroke-width: 0.4167;
+  pointer-events: auto;
 }
 
-.art-map-state-expanded[data-phase="collapsing"] .art-map-state-expanded-shadow {
-  opacity: 0;
-}
-
+.art-map-state-shadow,
 .art-map-state-pins {
-  opacity: 1;
+  opacity: 0;
   transition: opacity 200ms ease-out;
 }
 
-.art-map-state-expanded[data-phase="entering"] .art-map-state-pins,
-.art-map-state-expanded[data-phase="collapsing"] .art-map-state-pins {
-  opacity: 0;
+.art-map-state-expanded[data-active="true"] .art-map-state-shadow,
+.art-map-state-expanded[data-active="true"] .art-map-state-pins {
+  opacity: 1;
+}
+
+.art-map-state-expanded[data-active="true"] .art-map-pin {
+  pointer-events: auto;
+}
+
+.art-map-state-base:focus {
+  outline: none;
+}
+
+.art-map-state-base:focus-visible {
+  outline: 2px solid #1e40af;
+  outline-offset: 2px;
+}
+
+.art-map-pin,
+.art-map-pin:focus,
+.art-map-pin:focus-visible {
+  outline: none;
+}
+
+.art-map-pin-label {
+  --pin-label-transition-duration: calc(500ms / 0.9);
+  fill: #0f172a;
+  font: 22px system-ui, sans-serif;
   pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--pin-label-transition-duration) ease-out,
+    visibility 0s var(--pin-label-transition-duration);
+}
+
+.art-map-pin-label[data-visible="true"] {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .art-map-state-expanded,
+  .art-map-state-shape,
+  .art-map-state-shadow,
+  .art-map-state-pins,
+  .art-map-pin-label {
+    transition: none;
+  }
+}
+
+.art-gallery-dialog[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.art-gallery-dialog::backdrop {
+  background: rgb(15 23 42 / 58%);
+  backdrop-filter: blur(4px);
+}
+
+.art-preview-navigation {
+  position: absolute;
+  z-index: 10;
+  padding: 0.75rem;
+  border: 2px solid rgb(255 255 255 / 50%);
+  border-radius: 50%;
+  color: white;
+  background: rgb(15 23 42 / 55%);
+}
+
+.art-preview-navigation:disabled {
+  opacity: 0.35;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .art-map-state-expanded {
-    transition: transform var(--expand-duration) ease-out;
+  .art-preview-image {
+    animation: rotateY360 1s ease-out;
   }
 }
 

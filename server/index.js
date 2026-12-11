@@ -12,7 +12,7 @@ import { PDFDocument } from 'pdf-lib';
 import { PDFParse } from 'pdf-parse';
 import { google } from 'googleapis';
 import { toZonedTime, fromZonedTime } from 'date-fns-tz';
-import { generateSignedUrl, generateSignedUrlsForPrefix, isValidFilePath } from './utils/gcsHelper.js';
+import { generateSignedUrl, getSignedFilesForPrefix, isValidFilePath } from './utils/gcsHelper.js';
 import { parseWorkoutScreenshotText } from './utils/workoutScreenshotParser.js';
 import YahooFinance2 from 'yahoo-finance2';
 
@@ -1526,17 +1526,19 @@ app.get('/api/interests/art-museums/:code/artworks', async (req, res) => {
 
         const GCS_BUCKET_NAME = process.env.GCS_BUCKET_NAME || 'distilledchild';
 
-        // Generate signed URLs for all images in museum folder
-        const artworks = await generateSignedUrlsForPrefix(
+        const items = await getSignedFilesForPrefix(
             storage,
             GCS_BUCKET_NAME,
             `interests/art/${code}/`,
             /\.(png|jpg|jpeg|gif|webp)$/i,
-            60 // 1 hour expiry
+            60,
+            { refresh: req.query.refresh === '1' }
         );
 
-        console.log(`[ART-MUSEUM] Loaded ${artworks.length} artworks for ${code}`);
-        res.json({ artworks });
+        // Keep the URL list for older clients. The gallery uses the stable object IDs in items.
+        const artworks = items.flatMap(item => item.url ? [item.url] : []);
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ artworks, items });
     } catch (err) {
         console.error('[ART-MUSEUM] Error fetching artworks:', err);
         res.status(500).json({ error: 'Internal server error' });
